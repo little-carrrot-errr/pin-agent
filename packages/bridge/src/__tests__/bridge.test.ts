@@ -223,13 +223,17 @@ describe('Bridge server security guardrails', () => {
     try {
       const base = `http://${handle.host}:${handle.port}`;
 
-      // Evil website CSRF attempt -> 403 Forbidden
+      // Evil website CSRF attempt (even trying to spoof headers) -> 403 Forbidden
       const evilResp = await fetch(`${base}/api/config`, {
-        headers: { Origin: 'https://evil-attacker.example' }
+        headers: {
+          Origin: 'https://evil-attacker.example',
+          'X-Pin-Agent-Client': 'extension',
+          'X-Pin-Agent-Extension-Id': 'abcdefghijklmnopabcdefghijklmnop'
+        }
       });
       expect(evilResp.status).toBe(403);
 
-      // Genuine Chrome Extension background origin + custom header -> 200 OK
+      // Genuine Chrome Extension page with Origin -> 200 OK
       const extResp = await fetch(`${base}/api/config`, {
         headers: {
           Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop',
@@ -239,6 +243,15 @@ describe('Bridge server security guardrails', () => {
       expect(extResp.status).toBe(200);
       const extJson = (await extResp.json()) as { ok: boolean };
       expect(extJson.ok).toBe(true);
+
+      // Chrome MV3 background service worker GET fetch (omits Origin, sends custom preflighted headers) -> 200 OK
+      const swResp = await fetch(`${base}/api/config`, {
+        headers: {
+          'X-Pin-Agent-Client': 'extension',
+          'X-Pin-Agent-Extension-Id': 'abcdefghijklmnopabcdefghijklmnop'
+        }
+      });
+      expect(swResp.status).toBe(200);
     } finally {
       await handle.close();
       process.env.PIN_AGENT_HOME = prevHome;

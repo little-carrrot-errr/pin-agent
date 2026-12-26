@@ -120,7 +120,7 @@ async function build() {
     await fs.writeFile(path.join(iconsDir, `icon${size}.png`), generatePinIconPng(size));
   }
 
-  const entries = ['background.ts', 'content.ts', 'options.ts', 'popup.ts'];
+  const entries = ['background.ts', 'content.ts', 'options.ts', 'sidepanel.ts'];
   for (const entry of entries) {
     await esbuild.build({
       entryPoints: [path.join(rootDir, 'src', entry)],

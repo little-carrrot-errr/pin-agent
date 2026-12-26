@@ -3,10 +3,35 @@ import type {
   ChatTurnRequest,
   DistillNoteRequest,
   PinAgentConfig,
-  SaveNoteToHtmlRequest
+  SaveNoteToHtmlRequest,
+  TextQuoteAnchor
 } from '@pin-agent/shared';
 
 const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:17321';
+
+export interface ActivePageSelectionContext {
+  tabId: number;
+  fileUrl: string;
+  pageTitle: string;
+  sectionHeading?: string;
+  surroundingText?: string;
+  anchor?: TextQuoteAnchor;
+  followup?: {
+    noteId: string;
+    agentId?: string;
+    sessionId?: string;
+    repoAlias?: string;
+    noteTitle?: string;
+  };
+  updatedAt: number;
+}
+
+let latestContext: ActivePageSelectionContext | null = null;
+
+// Clicking the PinAgent toolbar icon natively toggles Chrome's right Side Panel (zero page overlap!)
+chrome.sidePanel
+  ?.setPanelBehavior({ openPanelOnActionClick: true })
+  .catch(() => {});
 
 async function getBridgeConnection(): Promise<{ baseUrl: string; token: string }> {
   const stored = await chrome.storage.local.get(['bridgeUrl', 'bridgeToken']);
@@ -15,17 +40,23 @@ async function getBridgeConnection(): Promise<{ baseUrl: string; token: string }
   return { baseUrl, token };
 }
 
-async function bridgeFetch(path: string, init: RequestInit = {}): Promise<any> {
-  const { baseUrl, token } = await getBridgeConnection();
+function buildAuthHeaders(token: string, extra?: Record<string, string>): Record<string, string> {
   const headers: Record<string, string> = {
     'X-Pin-Agent-Client': 'extension',
-    ...(init.headers as Record<string, string> | undefined)
+    'X-Pin-Agent-Extension-Id': chrome.runtime.id,
+    ...(extra || {})
   };
-  if (init.body && !headers['Content-Type']) {
-    headers['Content-Type'] = 'application/json';
-  }
   if (token) {
     headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+async function bridgeFetch(path: string, init: RequestInit = {}): Promise<any> {
+  const { baseUrl, token } = await getBridgeConnection();
+  const headers = buildAuthHeaders(token, init.headers as Record<string, string> | undefined);
+  if (init.body && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
   }
   const resp = await fetch(`${baseUrl}${path}`, {
     ...init,
@@ -38,7 +69,64 @@ async function bridgeFetch(path: string, init: RequestInit = {}): Promise<any> {
   return data;
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // Handle synchronous user-gesture `chrome.sidePanel.open` immediately before any `await`!
+  if (msg?.type === 'ext:openSidePanelWithContext') {
+    const tabId = sender.tab?.id;
+    if (tabId) {
+      latestContext = {
+        ...msg.context,
+        tabId,
+        updatedAt: Date.now()
+      };
+      chrome.storage.session?.set({ latestContext }).catch(() => {});
+
+      // Must call sidePanel.open synchronously inside the user-gesture message handler!
+      const openPromise = chrome.sidePanel?.open
+        ? chrome.sidePanel.open({ tabId })
+        : Promise.resolve();
+
+      openPromise
+        .then(() => {
+          // Notify already-open sidepanel (if any) to update immediately
+          chrome.runtime
+            .sendMessage({ type: 'sidepanel:contextUpdated', context: latestContext })
+            .catch(() => {});
+          sendResponse({ ok: true });
+        })
+        .catch((err: any) => {
+          sendResponse({ ok: false, error: err?.message || String(err) });
+        });
+      return true;
+    }
+  }
+
+  if (msg?.type === 'ext:syncSelectionPassive') {
+    const tabId = sender.tab?.id;
+    if (tabId) {
+      latestContext = {
+        ...msg.context,
+        tabId,
+        updatedAt: Date.now()
+      };
+      chrome.storage.session?.set({ latestContext }).catch(() => {});
+      chrome.runtime
+        .sendMessage({ type: 'sidepanel:contextUpdated', context: latestContext })
+        .catch(() => {});
+    }
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg?.type === 'ext:getLatestContext') {
+    (async () => {
+      if (latestContext) return { ok: true, context: latestContext };
+      const sess = await chrome.storage.session?.get('latestContext').catch(() => ({}));
+      return { ok: true, context: (sess as any)?.latestContext || null };
+    })().then(sendResponse);
+    return true;
+  }
+
   (async () => {
     switch (msg?.type) {
       case 'ext:openOptions': {
@@ -86,11 +174,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
   })()
     .then((res) => sendResponse(res))
-    .catch((err: any) =>
-      sendResponse({ ok: false, error: err?.message || String(err) })
-    );
+    .catch((err: any) => sendResponse({ ok: false, error: err?.message || String(err) }));
 
-  return true; // keep async message channel open
+  return true;
 });
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -125,11 +211,7 @@ chrome.runtime.onConnect.addListener((port) => {
 
     try {
       const { baseUrl, token } = await getBridgeConnection();
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'X-Pin-Agent-Client': 'extension'
-      };
-      if (token) headers.Authorization = `Bearer ${token}`;
+      const headers = buildAuthHeaders(token, { 'Content-Type': 'application/json' });
 
       const resp = await fetch(`${baseUrl}/api/chat/stream`, {
         method: 'POST',

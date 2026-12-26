@@ -12,11 +12,13 @@ import {
 let currentConfig: PinAgentConfig = createDefaultConfig();
 let detectedMap = new Map<string, { installed: boolean; resolvedPath?: string }>();
 
-const bridgeBadge = document.getElementById('bridgeBadge') as HTMLSpanElement;
+const bridgeDot = document.getElementById('bridgeDot') as HTMLSpanElement;
+const bridgeLabel = document.getElementById('bridgeLabel') as HTMLSpanElement;
+const configPathHint = document.getElementById('configPathHint') as HTMLDivElement;
 const bridgeUrlInput = document.getElementById('bridgeUrl') as HTMLInputElement;
 const bridgeTokenInput = document.getElementById('bridgeToken') as HTMLInputElement;
 const btnReconnect = document.getElementById('btnReconnect') as HTMLButtonElement;
-const configPathHint = document.getElementById('configPathHint') as HTMLSpanElement;
+const btnToggleTheme = document.getElementById('btnToggleTheme') as HTMLButtonElement;
 
 const proxyModeSelect = document.getElementById('proxyMode') as HTMLSelectElement;
 const httpProxyInput = document.getElementById('httpProxy') as HTMLInputElement;
@@ -24,7 +26,7 @@ const socksProxyInput = document.getElementById('socksProxy') as HTMLInputElemen
 const shellInitInput = document.getElementById('shellInit') as HTMLInputElement;
 const noProxyInput = document.getElementById('noProxy') as HTMLInputElement;
 const btnTestProxy = document.getElementById('btnTestProxy') as HTMLButtonElement;
-const proxyTestResult = document.getElementById('proxyTestResult') as HTMLSpanElement;
+const proxyTestResult = document.getElementById('proxyTestResult') as HTMLDivElement;
 
 const agentsContainer = document.getElementById('agentsContainer') as HTMLDivElement;
 const btnAddAgent = document.getElementById('btnAddAgent') as HTMLButtonElement;
@@ -40,15 +42,15 @@ const saveMsg = document.getElementById('saveMsg') as HTMLSpanElement;
 const btnSaveAll = document.getElementById('btnSaveAll') as HTMLButtonElement;
 
 async function loadAll(): Promise<void> {
-  const stored = await chrome.storage.local.get(['bridgeUrl', 'bridgeToken']);
+  const stored = await chrome.storage.local.get(['bridgeUrl', 'bridgeToken', 'uiTheme']);
+  document.documentElement.dataset.theme = stored.uiTheme === 'dark' ? 'dark' : 'light';
   bridgeUrlInput.value = String(stored.bridgeUrl || 'http://127.0.0.1:17321');
   bridgeTokenInput.value = String(stored.bridgeToken || '');
 
   try {
     const res = await chrome.runtime.sendMessage({ type: 'bridge:getConfig' });
-    if (!res?.ok || !res.config) {
-      throw new Error(res?.error || '未连接');
-    }
+    if (!res?.ok || !res.config) throw new Error(res?.error || 'Offline');
+
     currentConfig = res.config as PinAgentConfig;
     detectedMap = new Map(
       (res.detectedAgents || []).map((a: any) => [
@@ -56,17 +58,23 @@ async function loadAll(): Promise<void> {
         { installed: Boolean(a.installed), resolvedPath: a.resolvedPath }
       ])
     );
-    bridgeBadge.className = 'pill ok';
-    bridgeBadge.textContent = '🟢 Bridge 已连接';
-    configPathHint.textContent = `本地配置文件: ${res.configPath || '~/.pin-agent/config.json'}`;
+    bridgeDot.className = 'dot ok';
+    bridgeLabel.textContent = '守护桥在线';
+    configPathHint.textContent = res.configPath || '~/.pin-agent/config.json';
   } catch (err: any) {
-    bridgeBadge.className = 'pill off';
-    bridgeBadge.textContent = '🔴 Bridge 未启动';
-    configPathHint.textContent = `连接提示: ${err?.message || '请先运行 npx @pin-agent/bridge start'}`;
+    bridgeDot.className = 'dot err';
+    bridgeLabel.textContent = '守护桥未启动';
+    configPathHint.textContent = err?.message || '请运行 pnpm start:bridge';
   }
 
   renderForm();
 }
+
+btnToggleTheme.addEventListener('click', async () => {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  await chrome.storage.local.set({ uiTheme: next });
+});
 
 function renderForm(): void {
   proxyModeSelect.value = currentConfig.proxy.mode || 'url';
@@ -82,7 +90,7 @@ function renderForm(): void {
   for (const tpl of currentConfig.templates) {
     const opt = document.createElement('option');
     opt.value = tpl.id;
-    opt.textContent = `${tpl.name} — ${tpl.description}`;
+    opt.textContent = tpl.name;
     if (tpl.id === currentConfig.defaultTemplateId) opt.selected = true;
     defaultTemplateSelect.appendChild(opt);
   }
@@ -95,76 +103,79 @@ function renderAgents(): void {
   agentsContainer.innerHTML = '';
   currentConfig.agents.forEach((agent, idx) => {
     const det = detectedMap.get(agent.id);
-    const wrap = document.createElement('div');
-    wrap.className = 'agent-item';
+    const card = document.createElement('div');
+    card.className = 'sub-card agent-item';
 
     const envText = Object.entries(agent.env || {})
       .map(([k, v]) => `${k}=${v}`)
       .join('\n');
 
-    wrap.innerHTML = `
-      <div class="agent-head">
-        <div style="display:flex;align-items:center;gap:10px;">
-          <input type="checkbox" data-field="enabled" ${agent.enabled ? 'checked' : ''} title="启用该 Agent" />
-          <strong style="font-size:14.5px;color:#fde68a;">${escapeHtml(agent.name)}</strong>
-          <span class="pill ${det?.installed ? 'ok' : 'off'}">
-            ${det?.installed ? `✅ 已安装 (${escapeHtml(det.resolvedPath || agent.command)})` : '⚪ 未在 PATH 检测到'}
+    card.innerHTML = `
+      <div class="sub-head">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <input type="checkbox" class="switch-input" data-field="enabled" ${agent.enabled ? 'checked' : ''} title="启用该 CLI" />
+          <strong style="font-size:14px;">${escapeHtml(agent.name)}</strong>
+          <span class="badge ${det?.installed ? 'ok' : ''}">
+            ${det?.installed ? `已检测到 · ${escapeHtml(det.resolvedPath || agent.command)}` : '未在 PATH 检测到'}
           </span>
         </div>
-        <button type="button" class="btn danger" data-action="remove-agent" style="padding:4px 10px;font-size:11.5px;">移除</button>
+        <button type="button" class="btn ghost-danger" data-action="remove-agent">移除</button>
       </div>
-      <div class="grid-2" style="margin-bottom:8px;">
-        <div>
-          <label>Agent ID / 显示名称</label>
-          <div style="display:grid;grid-template-columns:1fr 1.6fr;gap:6px;">
-            <input type="text" data-field="id" value="${escapeHtml(agent.id)}" placeholder="id" />
-            <input type="text" data-field="name" value="${escapeHtml(agent.name)}" placeholder="显示名称" />
-          </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label>可执行命令 (或绝对路径)</label>
+          <input type="text" data-field="command" value="${escapeHtml(agent.command)}" placeholder="agy / claude / opencode" />
         </div>
-        <div>
-          <label>可执行命令 (PATH 命令名或绝对路径)</label>
-          <input type="text" data-field="command" value="${escapeHtml(agent.command)}" placeholder="如 agy / claude / opencode" />
-        </div>
-      </div>
-      <div class="grid-2" style="margin-bottom:8px;">
-        <div>
-          <label>🌐 该 CLI 的按需代理策略</label>
+        <div class="field">
+          <label>按需代理策略</label>
           <select data-field="proxyMode">
-            <option value="auto" ${agent.proxyMode === 'auto' ? 'selected' : ''}>智能按需 (Auto：代理端口在线才挂载，离线自动直连)</option>
-            <option value="on" ${agent.proxyMode === 'on' ? 'selected' : ''}>强制走全局代理 (On)</option>
-            <option value="off" ${agent.proxyMode === 'off' ? 'selected' : ''}>纯净直连 (Off：显式清空代理变量)</option>
-            <option value="custom" ${agent.proxyMode === 'custom' ? 'selected' : ''}>使用下方独立代理 URL (Custom)</option>
+            <option value="auto" ${agent.proxyMode === 'auto' ? 'selected' : ''}>智能按需 (Auto · 端口在线才挂载)</option>
+            <option value="on" ${agent.proxyMode === 'on' ? 'selected' : ''}>强制开启全局代理 (On)</option>
+            <option value="off" ${agent.proxyMode === 'off' ? 'selected' : ''}>纯净直连 (Off · 清空代理变量)</option>
+            <option value="custom" ${agent.proxyMode === 'custom' ? 'selected' : ''}>使用独立代理 URL (Custom)</option>
           </select>
         </div>
-        <div>
-          <label>独立代理 URL (仅选 Custom 时生效) / 可选指定模型</label>
-          <div style="display:grid;grid-template-columns:1.3fr 1fr;gap:6px;">
-            <input type="text" data-field="customProxyUrl" value="${escapeHtml(agent.customProxyUrl || '')}" placeholder="http://127.0.0.1:7890" />
-            <input type="text" data-field="model" value="${escapeHtml(agent.model || '')}" placeholder="默认模型(可留空)" />
-          </div>
-        </div>
       </div>
-      <div class="grid-2">
-        <div>
-          <label>独立环境变量 (每行一个 KEY=VALUE，如自定义网关 BASE_URL)</label>
-          <textarea data-field="env" rows="2" placeholder="可选，如 ANTHROPIC_BASE_URL=https://...">${escapeHtml(envText)}</textarea>
-        </div>
-        <div style="display:flex;flex-direction:column;justify-content:center;gap:6px;padding-top:14px;">
-          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-weight:600;">
-            <input type="checkbox" data-field="readOnlyDefault" ${agent.readOnlyDefault !== false ? 'checked' : ''} />
-            🔒 默认开启「代码仓只读考证安全锁」（防问答时误改业务源码）
+
+      <details class="adv-box">
+        <summary>高级选项 (模型、只读安全锁、独立代理与环境变量)</summary>
+        <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px;">
+          <div class="grid-2">
+            <div class="field">
+              <label>显示名称 / ID</label>
+              <div style="display:grid;grid-template-columns:1.5fr 1fr;gap:6px;">
+                <input type="text" data-field="name" value="${escapeHtml(agent.name)}" />
+                <input type="text" data-field="id" value="${escapeHtml(agent.id)}" />
+              </div>
+            </div>
+            <div class="field">
+              <label>独立代理 URL / 指定模型 (可选)</label>
+              <div style="display:grid;grid-template-columns:1.3fr 1fr;gap:6px;">
+                <input type="text" data-field="customProxyUrl" value="${escapeHtml(agent.customProxyUrl || '')}" placeholder="http://127.0.0.1:7890" />
+                <input type="text" data-field="model" value="${escapeHtml(agent.model || '')}" placeholder="默认模型" />
+              </div>
+            </div>
+          </div>
+          <div class="field">
+            <label>独立环境变量 (每行一个 KEY=VALUE，例如 ANTHROPIC_BASE_URL)</label>
+            <textarea data-field="env" rows="2" placeholder="KEY=VALUE">${escapeHtml(envText)}</textarea>
+          </div>
+          <label class="switch-row">
+            <input type="checkbox" class="switch-input" data-field="readOnlyDefault" ${agent.readOnlyDefault !== false ? 'checked' : ''} />
+            <span>默认开启代码仓只读考证安全锁（防止问答时误改业务源码）</span>
           </label>
         </div>
-      </div>
+      </details>
     `;
 
-    wrap.querySelector('[data-action="remove-agent"]')?.addEventListener('click', () => {
+    card.querySelector('[data-action="remove-agent"]')?.addEventListener('click', () => {
       syncDomToConfig();
       currentConfig.agents.splice(idx, 1);
       renderAgents();
     });
 
-    agentsContainer.appendChild(wrap);
+    agentsContainer.appendChild(card);
   });
 }
 
@@ -172,33 +183,33 @@ function renderWorkspaces(): void {
   workspacesContainer.innerHTML = '';
   if (currentConfig.workspaces.length === 0) {
     workspacesContainer.innerHTML =
-      '<div style="color:var(--muted);font-size:12.5px;padding:6px 0;">暂未添加本地代码仓库。点击右上角「＋ 添加代码仓库」即可在阅读 HTML 时关联源码考证。</div>';
+      '<div style="color:var(--ink-muted);font-size:12.5px;">暂未添加本地源码仓库。点击右上角「+ 添加仓库」，即可在阅读 HTML 时让 CLI 直接检索真实源码。</div>';
     return;
   }
 
   currentConfig.workspaces.forEach((ws, idx) => {
     const row = document.createElement('div');
-    row.className = 'ws-item';
+    row.className = 'sub-card ws-item';
     row.innerHTML = `
       <div class="grid-3">
-        <div>
-          <label>仓库别名 (写入 HTML，可安全公开)</label>
-          <input type="text" data-ws-field="alias" value="${escapeHtml(ws.alias)}" placeholder="如 summary-agent-chat" />
+        <div class="field">
+          <label>仓库别名 (写入 HTML)</label>
+          <input type="text" data-ws-field="alias" value="${escapeHtml(ws.alias)}" placeholder="summary-agent-chat" />
         </div>
-        <div>
-          <label>本机绝对路径 (仅存本机 ~/.pin-agent，不进 HTML)</label>
+        <div class="field">
+          <label>本机绝对路径 (仅存本机，不进 HTML)</label>
           <input type="text" data-ws-field="path" value="${escapeHtml(ws.path)}" placeholder="/Users/.../your-repo" />
         </div>
-        <div>
-          <label>点击源码徽章唤起 IDE</label>
-          <div style="display:flex;gap:6px;">
+        <div class="field">
+          <label>点击徽章唤起 IDE</label>
+          <div style="display:flex;gap:6px;align-items:center;">
             <select data-ws-field="ideScheme">
               <option value="idea" ${ws.ideScheme === 'idea' ? 'selected' : ''}>IntelliJ IDEA</option>
               <option value="vscode" ${!ws.ideScheme || ws.ideScheme === 'vscode' ? 'selected' : ''}>VS Code</option>
               <option value="cursor" ${ws.ideScheme === 'cursor' ? 'selected' : ''}>Cursor</option>
               <option value="antigravity" ${ws.ideScheme === 'antigravity' ? 'selected' : ''}>Antigravity</option>
             </select>
-            <button type="button" class="btn danger" data-action="remove-ws" style="padding:6px 10px;">✕</button>
+            <button type="button" class="btn ghost-danger" data-action="remove-ws">✕</button>
           </div>
         </div>
       </div>
@@ -234,13 +245,10 @@ function syncDomToConfig(): void {
       const getChk = (f: string) =>
         Boolean((card.querySelector(`[data-field="${f}"]`) as HTMLInputElement)?.checked);
 
-      const envLines = getVal('env').split(/\r?\n/);
       const env: Record<string, string> = {};
-      for (const line of envLines) {
+      for (const line of getVal('env').split(/\r?\n/)) {
         const eq = line.indexOf('=');
-        if (eq > 0) {
-          env[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
-        }
+        if (eq > 0) env[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
       }
 
       return {
@@ -276,7 +284,7 @@ btnAddAgent.addEventListener('click', () => {
   syncDomToConfig();
   currentConfig.agents.push({
     id: `custom-${currentConfig.agents.length + 1}`,
-    name: '自定义 CLI Agent',
+    name: 'Custom CLI',
     command: 'my-cli',
     enabled: true,
     protocol: 'custom-template',
@@ -290,7 +298,7 @@ btnAddAgent.addEventListener('click', () => {
 btnAddWorkspace.addEventListener('click', () => {
   syncDomToConfig();
   currentConfig.workspaces.push({
-    alias: `my-repo-${currentConfig.workspaces.length + 1}`,
+    alias: `repo-${currentConfig.workspaces.length + 1}`,
     path: '',
     ideScheme: 'idea'
   });
@@ -306,8 +314,9 @@ btnReconnect.addEventListener('click', async () => {
 });
 
 btnTestProxy.addEventListener('click', async () => {
-  proxyTestResult.textContent = '探测中...';
-  proxyTestResult.style.color = '#cbd5e1';
+  proxyTestResult.style.display = 'block';
+  proxyTestResult.textContent = '正在探测本地代理端口...';
+  proxyTestResult.style.color = 'var(--ink-2)';
   const res = await chrome.runtime.sendMessage({
     type: 'bridge:testProxy',
     payload: {
@@ -316,11 +325,11 @@ btnTestProxy.addEventListener('click', async () => {
     }
   });
   if (res?.ok) {
-    proxyTestResult.textContent = res.alive ? `🟢 ${res.detail}` : `🟠 ${res.detail}`;
-    proxyTestResult.style.color = res.alive ? '#6ee7b7' : '#fcd34d';
+    proxyTestResult.textContent = res.detail;
+    proxyTestResult.style.color = res.alive ? 'var(--emerald)' : 'var(--amber)';
   } else {
-    proxyTestResult.textContent = `🔴 探测失败: ${res?.error || 'Bridge 未连接'}`;
-    proxyTestResult.style.color = '#fca5a5';
+    proxyTestResult.textContent = `探测失败: ${res?.error || '守护桥未连接'}`;
+    proxyTestResult.style.color = 'var(--rose)';
   }
 });
 
@@ -332,7 +341,7 @@ btnSaveAll.addEventListener('click', async () => {
   });
 
   btnSaveAll.disabled = true;
-  saveMsg.textContent = '正在保存同步至本地 Bridge...';
+  saveMsg.textContent = '正在同步保存...';
   const res = await chrome.runtime.sendMessage({
     type: 'bridge:saveConfig',
     config: currentConfig
@@ -348,11 +357,11 @@ btnSaveAll.addEventListener('click', async () => {
       ])
     );
     renderForm();
-    saveMsg.textContent = '✅ 已保存并同步至 ~/.pin-agent/config.json！';
-    saveMsg.style.color = '#6ee7b7';
+    saveMsg.textContent = '已保存并同步至本地 Bridge';
+    saveMsg.style.color = 'var(--emerald)';
   } else {
-    saveMsg.textContent = `❌ 保存失败: ${res?.error || '请确认本地 Bridge 已启动'}`;
-    saveMsg.style.color = '#fca5a5';
+    saveMsg.textContent = `保存失败: ${res?.error || '请确认本地 Bridge 已启动'}`;
+    saveMsg.style.color = 'var(--rose)';
   }
 });
 

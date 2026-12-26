@@ -1,11 +1,13 @@
 {
   "manifest_version": 3,
   "name": "PinAgent — HTML × Local CLI Agent Sticky Notes",
-  "version": "0.1.0",
-  "description": "Select text on any local HTML page, chat with local CLI agents (agy, Claude Code, OpenCode, Gemini, Codex), and pin self-contained sticky notes.",
+  "version": "0.2.0",
+  "description": "Select text on any local HTML page, chat with local CLI agents in Chrome's native right Side Panel, and pin self-contained sticky notes.",
   "permissions": [
     "storage",
-    "activeTab"
+    "activeTab",
+    "tabs",
+    "sidePanel"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
@@ -15,13 +17,15 @@
   "background": {
     "service_worker": "background.js"
   },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
   "options_ui": {
     "page": "options.html",
     "open_in_tab": true
   },
   "action": {
-    "default_popup": "popup.html",
-    "default_title": "PinAgent",
+    "default_title": "打开 PinAgent 右侧边栏",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

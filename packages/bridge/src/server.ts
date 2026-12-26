@@ -32,8 +32,9 @@ export interface BridgeServerHandle {
 }
 
 function isAuthorizedRequest(req: http.IncomingMessage, expectedToken: string): boolean {
-  const origin = req.headers.origin || '';
+  const origin = req.headers.origin;
   const clientHeader = req.headers['x-pin-agent-client'];
+  const extIdHeader = String(req.headers['x-pin-agent-extension-id'] || '');
   const authHeader = req.headers.authorization || '';
   const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
@@ -42,10 +43,21 @@ function isAuthorizedRequest(req: http.IncomingMessage, expectedToken: string): 
     return true;
   }
 
-  // 2. Trusted browser extension background/options page origin + custom preflighted header
-  const isExtensionOrigin =
-    origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://');
-  if (isExtensionOrigin && clientHeader === 'extension') {
+  // 2. If browser sent an Origin header, strictly reject any non-extension origin
+  //    (blocks 100% of http://, https://, and file:// "Origin: null" web pages!)
+  if (typeof origin === 'string' && origin.length > 0) {
+    const isExtensionOrigin =
+      origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://');
+    if (!isExtensionOrigin) {
+      return false;
+    }
+    return clientHeader === 'extension';
+  }
+
+  // 3. Chrome MV3 Service Worker privileged fetch (where host_permissions omits Origin on GET):
+  //    Normal web pages CANNOT send custom headers without triggering a CORS preflight carrying Origin.
+  const isValidExtId = /^[a-p]{32}$/.test(extIdHeader) || /^[0-9a-f-]{36}$/i.test(extIdHeader);
+  if (clientHeader === 'extension' && isValidExtId) {
     return true;
   }
 
@@ -61,7 +73,7 @@ function setCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse): vo
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, X-Pin-Agent-Client'
+    'Content-Type, Authorization, X-Pin-Agent-Client, X-Pin-Agent-Extension-Id'
   );
 }
 
