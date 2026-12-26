@@ -24,6 +24,7 @@ import {
   closePersistentDialogSession,
   distillConversationToNote,
   getActivePersistentSessionsInfo,
+  prewarmDistillerSession,
   runAgentChatStream
 } from './cli-runner.js';
 import { applyDiscoveryToConfig, discoverLocalEnvironment } from './discover.js';
@@ -155,6 +156,8 @@ export async function startBridgeServer(opts?: {
       if (req.method === 'GET' && url.pathname === '/api/config') {
         const config = await loadConfig();
         const detectedAgents = await detectInstalledAgents(config.agents);
+        // Pre-warm lightweight distiller worker as soon as Side Panel connects!
+        void prewarmDistillerSession(config, config.defaultAgentId);
         sendJson(res, 200, {
           ok: true,
           configPath: getConfigPath(),
@@ -338,6 +341,8 @@ export async function startBridgeServer(opts?: {
 
         try {
           await runAgentChatStream(config, body, writeEvent, ac.signal);
+          // Background pre-warm the low-effort distiller worker so clicking "提炼钉入段落" seconds later has 0ms cold-start!
+          void prewarmDistillerSession(config, body.agentId, body.proxyOverride);
         } catch (err: any) {
           if (!emittedError) {
             writeEvent({ type: 'error', message: err?.message || String(err) });
@@ -352,9 +357,14 @@ export async function startBridgeServer(opts?: {
 
       // POST /api/distill
       if (req.method === 'POST' && url.pathname === '/api/distill') {
+        req.socket.setTimeout(0);
         const body = await readJsonBody<DistillNoteRequest>(req);
         const config = await loadConfig();
-        const draft = await distillConversationToNote(config, body);
+        const ac = new AbortController();
+        res.on('close', () => {
+          if (!res.writableEnded) ac.abort();
+        });
+        const draft = await distillConversationToNote(config, body, ac.signal);
         sendJson(res, 200, { ok: true, draft });
         return;
       }

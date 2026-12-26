@@ -425,6 +425,33 @@
       color: inherit;
       padding: 0;
     }
+    .md-body table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 8px 0;
+      font-size: 12px;
+      background: var(--surface);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .md-body th, .md-body td {
+      border: 1px solid var(--border);
+      padding: 5px 8px;
+      text-align: left;
+      vertical-align: top;
+    }
+    .md-body th {
+      background: var(--surface-2);
+      font-weight: 600;
+    }
+    .md-body blockquote {
+      margin: 7px 0;
+      padding: 6px 10px;
+      border-left: 3px solid var(--accent);
+      background: var(--accent-soft);
+      border-radius: 5px;
+      font-size: 12.4px;
+    }
 
     .err-box {
       padding: 8px 10px;
@@ -853,6 +880,35 @@
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
+      transition: opacity 0.12s;
+    }
+    .btn-solid:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .distill-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--ink-2);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 2px 9px;
+    }
+    .distill-pill button {
+      border: none;
+      background: transparent;
+      color: var(--accent);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+      padding: 0;
+    }
+    .distill-pill button:hover {
+      text-decoration: underline;
     }
     .btn-outline {
       background: transparent;
@@ -988,8 +1044,11 @@
     <!-- Note Preview & Save Sheet -->
     <div id="sheetMask" class="sheet-mask">
       <div class="sheet">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <strong style="font-size:13.5px;">钉入自包含 HTML 便签</strong>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:13.5px;">钉入自包含 HTML 便签</strong>
+            <span id="distillStatus" class="distill-pill" style="display:none;"></span>
+          </div>
           <button id="btnCloseSheet" class="icon-btn" type="button">✕</button>
         </div>
 

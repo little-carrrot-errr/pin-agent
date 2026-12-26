@@ -10,8 +10,11 @@ import {
 import {
   buildCliInvocation,
   composeContextualPrompt,
+  extractJsonDraft,
+  fallbackMarkdownToNoteDraft,
   parseCliOutputLine,
   resolveCwdForTurn,
+  simpleMarkdownToHtml,
   type StreamParserState
 } from '../cli-runner.js';
 import {
@@ -178,6 +181,37 @@ describe('Multi-CLI invocation & stream parser', () => {
       expect(
         resolveCwdForTurn(['/Users/demo/repo'], 'file:///Users/demo/notes/huge-book.html', true, '/tmp/pa-sandbox')
       ).toBe('/Users/demo/repo');
+
+      // Verify Markdown table, blockquote, and source citation extraction for instant 0ms sticky-note prefill
+      const sampleMd = [
+        '### 核心对比 (GatewayDrainLifecycle.java:405-431)',
+        '| 报警现象 | 根本原因 |',
+        '| :--- | :--- |',
+        '| `TIME_WAIT` 暴涨 | 本端高并发短连接主动关闭 |',
+        '| `CLOSE_WAIT` 堆积 | 业务代码漏调 `close()` |',
+        '',
+        '> 一句话总结：TIME_WAIT 查连接池，CLOSE_WAIT 查代码泄漏！'
+      ].join('\n');
+
+      const draft = fallbackMarkdownToNoteDraft('TCP 四次挥手', '看不懂', sampleMd);
+      expect(draft.sourceBadge).toBe('GatewayDrainLifecycle.java:405-431');
+      expect(draft.leadHtml).toContain('一句话总结');
+      expect(draft.bodyHtml).toContain('<table class="sn-table">');
+      expect(draft.bodyHtml).toContain('<th>报警现象</th>');
+      expect(draft.bodyHtml).toContain('<div class="sn-talk">');
+
+      // If LLM returns raw Markdown inside JSON bodyHtml, extractJsonDraft auto-converts it to HTML
+      const extracted = extractJsonDraft(
+        JSON.stringify({
+          badgeTitle: 'TCP 状态排查',
+          cardTitle: 'TIME_WAIT 与 CLOSE_WAIT 对比',
+          leadHtml: '💡 一句话破题：查谁先挂电话',
+          bodyHtml: '- 第一条 **`TIME_WAIT`**\n- 第二条 **`CLOSE_WAIT`**'
+        })
+      );
+      expect(extracted?.bodyHtml).toContain('<ul>');
+      expect(extracted?.bodyHtml).toContain('<li>');
+      expect(simpleMarkdownToHtml(sampleMd)).toContain('<table class="sn-table">');
     } finally {
       process.env.PIN_AGENT_HOME = prevHome;
     }

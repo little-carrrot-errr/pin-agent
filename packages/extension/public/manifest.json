@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PinAgent",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Select text, pick SVG/DOM blocks, or paste/crop screenshots on local HTML pages to chat with persistent local CLI agents and pin sticky notes.",
   "permissions": [
     "storage",

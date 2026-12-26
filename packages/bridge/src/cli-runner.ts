@@ -146,7 +146,8 @@ export function buildPersistentCliInvocation(
   workspacePaths: string[],
   readOnly: boolean,
   cwd: string,
-  resumeSessionId?: string
+  resumeSessionId?: string,
+  lowEffortFastMode = false
 ): BuiltCliInvocation {
   if (kind === 'agy-stream') {
     const args: string[] = [
@@ -154,8 +155,13 @@ export function buildPersistentCliInvocation(
       '--output-format=stream-json',
       '--disable-slash-commands'
     ];
-    if (!readOnly) args.push('--mode=accept-edits');
-    if (agent.model) args.push(`--model=${agent.model}`);
+    if (lowEffortFastMode) {
+      // Gemini Helium (Low) is available on 100% of Antigravity plans and distills JSON 5x faster without burning frontier quota
+      args.push('--model=gemini-helium-low');
+    } else {
+      if (!readOnly) args.push('--mode=accept-edits');
+      if (agent.model) args.push(`--model=${agent.model}`);
+    }
     for (const dir of workspacePaths) {
       args.push('--add-dir', dir);
     }
@@ -173,6 +179,9 @@ export function buildPersistentCliInvocation(
     '--output-format',
     'stream-json'
   ];
+  if (lowEffortFastMode) {
+    args.push('--effort', 'low', '--tools', '');
+  }
   args.push('--permission-mode', readOnly ? 'plan' : 'acceptEdits');
   if (agent.model) args.push('--model', agent.model);
   for (const dir of workspacePaths) {
@@ -1145,11 +1154,50 @@ export async function runAgentChatStream(
   });
 }
 
+export async function prewarmDistillerSession(
+  config: PinAgentConfig,
+  agentId: string,
+  proxyOverride?: PinAgentConfig['agents'][number]['proxyMode']
+): Promise<void> {
+  const agent = config.agents.find((a) => a.id === agentId);
+  if (!agent) return;
+  const kind = supportsPersistentStream(agent);
+  if (!kind) return;
+
+  const dialogId = `__distiller__::${agent.id}`;
+  const existing = persistentSessions.get(dialogId);
+  if (existing && !existing.dead) return;
+
+  try {
+    const proxyExec = await resolveProxyForAgent(config, agent, proxyOverride);
+    const sandboxDir = await ensureSandboxWorkspaceDir();
+    const fingerprint = `distill::${agent.id}::${proxyExec.effectiveMode}::${proxyExec.proxyActive}`;
+    const inv = buildPersistentCliInvocation(
+      agent,
+      kind,
+      [],
+      true,
+      sandboxDir,
+      undefined,
+      true
+    );
+    spawnPersistentSession(dialogId, fingerprint, agent, kind, inv, proxyExec);
+  } catch {
+    // ignore background prewarm failure
+  }
+}
+
 export async function distillConversationToNote(
   config: PinAgentConfig,
   req: DistillNoteRequest,
   signal?: AbortSignal
 ): Promise<DistilledNoteDraft> {
+  const fallbackDraft = fallbackMarkdownToNoteDraft(
+    req.selectedText,
+    req.question,
+    req.answerMarkdown
+  );
+
   const tpl =
     config.templates.find((t) => t.id === req.templateId) ||
     config.templates[0] ||
@@ -1157,40 +1205,158 @@ export async function distillConversationToNote(
 
   const prompt = `${tpl.systemPrompt}
 
+重要补充约束：
+- 请仅基于下方已给出的【Agent 考证回答】直接提炼为紧凑的 HTML 便签 JSON，严禁调用任何文件/搜索工具。
+- "bodyHtml" 字段绝对不能为空！必须包含结构化要点（<ul><li>、<table class="sn-table"> 或 <pre class="sn-diagram">）。
+
 ---
 【原文划词片段】：
-${req.selectedText}
+${req.selectedText.slice(0, 800)}
 
 【用户提问】：
-${req.question}
+${req.question.slice(0, 500)}
 
 【Agent 考证回答】：
-${req.answerMarkdown}
+${req.answerMarkdown.slice(0, 8000)}
 ---
-请直接输出合法 JSON 对象（不要加 \`\`\`json 代码围栏）：`;
+请立即直接输出合法 JSON 对象（不要加 \`\`\`json 代码围栏）：`;
+
+  const agent = config.agents.find((a) => a.id === req.agentId);
+  const kind = agent ? supportsPersistentStream(agent) : null;
+
+  const timeoutAc = new AbortController();
+  const timeoutTimer = setTimeout(() => timeoutAc.abort(), 24_000);
+  const onParentAbort = () => timeoutAc.abort();
+  signal?.addEventListener('abort', onParentAbort, { once: true });
 
   let rawOutput = '';
   try {
-    const res = await runAgentChatStream(
-      config,
-      {
-        agentId: req.agentId,
-        prompt,
-        proxyOverride: req.proxyOverride,
-        readOnly: true,
-        repoAliases: req.repoAliases
-      },
-      () => {},
-      signal
-    );
-    rawOutput = res.fullText;
+    if (agent && kind) {
+      // Fast Path: Reuse (or spawn) the dedicated `--effort=low` warm persistent distiller process!
+      const dialogId = `__distiller__::${agent.id}`;
+      const proxyExec = await resolveProxyForAgent(config, agent, req.proxyOverride);
+      const sandboxDir = await ensureSandboxWorkspaceDir();
+      const fingerprint = `distill::${agent.id}::${proxyExec.effectiveMode}::${proxyExec.proxyActive}`;
+
+      let sess = persistentSessions.get(dialogId);
+      if (sess && (sess.dead || sess.fingerprint !== fingerprint)) {
+        closePersistentDialogSession(dialogId);
+        sess = undefined;
+      }
+      const isSharedBusy = Boolean(sess && sess.activeTurn !== null);
+      if (isSharedBusy) {
+        sess = undefined;
+      }
+      const useDialogId = isSharedBusy ? `${dialogId}::${Date.now()}` : dialogId;
+      const isTemporary = isSharedBusy;
+
+      if (!sess) {
+        const inv = buildPersistentCliInvocation(
+          agent,
+          kind,
+          [],
+          true,
+          sandboxDir,
+          undefined,
+          true
+        );
+        sess = spawnPersistentSession(useDialogId, fingerprint, agent, kind, inv, proxyExec);
+      }
+
+      try {
+        rawOutput = await new Promise<string>((resolve, reject) => {
+          const activeSess = sess!;
+          const state: StreamParserState = {
+            emittedIncrementalDelta: false,
+            fullText: '',
+            sessionId: activeSess.sessionId,
+            turnDone: false
+          };
+          const onAbort = () => {
+            activeSess.activeTurn = null;
+            closePersistentDialogSession(useDialogId);
+            reject(new Error('Distill timeout or aborted'));
+          };
+          timeoutAc.signal.addEventListener('abort', onAbort, { once: true });
+
+          activeSess.activeTurn = {
+            state,
+            onEvent: () => {},
+            resolve: (r) => {
+              timeoutAc.signal.removeEventListener('abort', onAbort);
+              resolve(r.fullText);
+            },
+            reject: (e) => {
+              timeoutAc.signal.removeEventListener('abort', onAbort);
+              reject(e);
+            }
+          };
+
+          const wire =
+            kind === 'agy-stream'
+              ? JSON.stringify({ event: 'user', message: { role: 'user', content: prompt } })
+              : JSON.stringify({ type: 'user', message: { role: 'user', content: prompt } });
+
+          const writeCb = (err?: Error | null) => {
+            if (err) {
+              timeoutAc.signal.removeEventListener('abort', onAbort);
+              activeSess.activeTurn = null;
+              closePersistentDialogSession(useDialogId);
+              reject(err);
+            }
+          };
+          if (activeSess.sawShellSentinel) {
+            activeSess.child.stdin.write(wire + '\n', writeCb);
+          } else {
+            activeSess.pendingStdinLines.push({ line: wire + '\n', cb: writeCb });
+          }
+        });
+      } finally {
+        // Reset distiller conversation every 6 distillations so context stays tiny & fast
+        if (isTemporary || (sess && sess.turnCount >= 6)) {
+          closePersistentDialogSession(useDialogId);
+        } else if (sess) {
+          sess.turnCount += 1;
+          touchIdleTimer(sess);
+        }
+      }
+    } else {
+      const res = await runAgentChatStream(
+        config,
+        {
+          agentId: req.agentId,
+          prompt,
+          proxyOverride: req.proxyOverride,
+          readOnly: true,
+          repoAliases: []
+        },
+        () => {},
+        timeoutAc.signal
+      );
+      rawOutput = res.fullText;
+    }
   } catch {
-    return fallbackMarkdownToNoteDraft(req.selectedText, req.question, req.answerMarkdown);
+    return fallbackDraft;
+  } finally {
+    clearTimeout(timeoutTimer);
+    signal?.removeEventListener('abort', onParentAbort);
   }
 
   const parsed = extractJsonDraft(rawOutput);
-  if (parsed) return parsed;
-  return fallbackMarkdownToNoteDraft(req.selectedText, req.question, req.answerMarkdown);
+  if (parsed) {
+    // Guarantee bodyHtml is never blank or shorter than meaningful HTML
+    if (!parsed.bodyHtml || parsed.bodyHtml.replace(/<[^>]+>/g, '').trim().length < 8) {
+      parsed.bodyHtml = fallbackDraft.bodyHtml;
+    }
+    if (!parsed.leadHtml && fallbackDraft.leadHtml) {
+      parsed.leadHtml = fallbackDraft.leadHtml;
+    }
+    if (!parsed.sourceBadge && fallbackDraft.sourceBadge) {
+      parsed.sourceBadge = fallbackDraft.sourceBadge;
+    }
+    return parsed;
+  }
+  return fallbackDraft;
 }
 
 export function extractJsonDraft(raw: string): DistilledNoteDraft | null {
@@ -1206,13 +1372,20 @@ export function extractJsonDraft(raw: string): DistilledNoteDraft | null {
 
   try {
     const obj = JSON.parse(fenceStripped.slice(firstBrace, lastBrace + 1));
-    if (typeof obj.bodyHtml === 'string' && obj.bodyHtml.trim()) {
+    if (obj && typeof obj === 'object' && (obj.bodyHtml || obj.badgeTitle || obj.cardTitle)) {
+      let body = typeof obj.bodyHtml === 'string' ? obj.bodyHtml.trim() : '';
+      // If LLM accidentally put Markdown instead of HTML tags inside bodyHtml, convert it!
+      if (body && !/<(p|ul|ol|li|table|pre|div)\b/i.test(body)) {
+        body = simpleMarkdownToHtml(body);
+      }
       return {
-        badgeTitle: String(obj.badgeTitle || obj.cardTitle || 'AI 便签').slice(0, 28),
-        cardTitle: String(obj.cardTitle || obj.badgeTitle || 'AI 考证便签'),
+        badgeTitle: String(obj.badgeTitle || obj.cardTitle || 'AI 便签')
+          .replace(/^📌\s*/, '')
+          .slice(0, 28),
+        cardTitle: String(obj.cardTitle || obj.badgeTitle || 'AI 考证便签').replace(/^📌\s*/, ''),
         sourceBadge: obj.sourceBadge ? String(obj.sourceBadge) : '',
         leadHtml: obj.leadHtml ? String(obj.leadHtml) : '',
-        bodyHtml: String(obj.bodyHtml)
+        bodyHtml: body
       };
     }
   } catch {
@@ -1226,13 +1399,50 @@ export function fallbackMarkdownToNoteDraft(
   question: string,
   answerMarkdown: string
 ): DistilledNoteDraft {
-  const shortTitle = (question || selectedText).replace(/\s+/g, ' ').trim().slice(0, 16) || '源码便签';
+  const cleanQ = question.replace(/\s+/g, ' ').trim();
+  const cleanSel = selectedText.replace(/\s+/g, ' ').trim();
+  const isVagueQ = /^(啥玩意|看不懂|没看懂|什么意思|解释一下|讲讲|说说)[，,。？?!！\s]*/.test(cleanQ);
+  const titleSeed = (!isVagueQ && cleanQ ? cleanQ : cleanSel || cleanQ || '源码便签')
+    .replace(/^[L1-3]+\s*一句话定调[：:]\s*/i, '')
+    .trim();
+  const shortTitle = titleSeed.slice(0, 16) || '源码便签';
+  const cardTitle =
+    !isVagueQ && cleanQ
+      ? cleanQ
+      : cleanSel
+        ? `拆解：${cleanSel.slice(0, 38)}${cleanSel.length > 38 ? '...' : ''}`
+        : `关于「${shortTitle}」的解析`;
+
+  // Auto-extract source file:line citation if present in answer
+  const srcMatch = answerMarkdown.match(
+    /\b([A-Za-z0-9_./-]+\.(?:java|ts|tsx|js|py|go|rs|cpp|c|xml|yaml|yml|sql|kt)):(\d+(?:-\d+)?)\b/
+  );
+  const sourceBadge = srcMatch ? `${srcMatch[1]}:${srcMatch[2]}` : '';
+
+  // Auto-extract concise 1-sentence takeaway for .sn-lead
+  const lines = answerMarkdown
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('```') && !l.startsWith('|') && !/^[-=]{3,}$/.test(l));
+  const quoteLine = lines.find((l) => l.startsWith('>') || /一句话/.test(l));
+  const rawLead = (quoteLine || lines[0] || '')
+    .replace(/^>\s*/, '')
+    .replace(/^#{1,4}\s*/, '')
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    .slice(0, 180);
+  const leadHtml = rawLead
+    ? rawLead.startsWith('💡')
+      ? rawLead
+      : `💡 一句话破题：${rawLead}`
+    : '';
+
   const htmlParagraphs = simpleMarkdownToHtml(answerMarkdown);
   return {
     badgeTitle: shortTitle,
-    cardTitle: question.trim() || `关于「${shortTitle}」的解答`,
-    sourceBadge: '',
-    leadHtml: '',
+    cardTitle,
+    sourceBadge,
+    leadHtml,
     bodyHtml: htmlParagraphs
   };
 }
@@ -1250,48 +1460,108 @@ export function simpleMarkdownToHtml(md: string): string {
     return `@@CODEBLOCK_${idx}@@`;
   });
 
-  const lines = withPlaceholders.split(/\r?\n/);
-  const out: string[] = [];
-  let inList = false;
-
   const inlineFmt = (s: string) =>
     s
       .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-      .replace(/`([^`]+)`/g, '<code>$1</code>');
+      .replace(/`([^`\n]+)`/g, '<code>$1</code>');
 
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) {
-      if (inList) {
-        out.push('</ul>');
-        inList = false;
-      }
+  const rawLines = withPlaceholders.split(/\r?\n/);
+  const out: string[] = [];
+  let listTag: 'ul' | 'ol' | null = null;
+
+  const closeList = () => {
+    if (listTag) {
+      out.push(`</${listTag}>`);
+      listTag = null;
+    }
+  };
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i].trim();
+    if (!line || /^---+$/.test(line)) {
+      closeList();
       continue;
     }
     if (/^@@CODEBLOCK_\d+@@$/.test(line)) {
-      if (inList) {
-        out.push('</ul>');
-        inList = false;
-      }
+      closeList();
       out.push(line);
       continue;
     }
-    const bullet = line.match(/^[-*•]\s+(.+)$/);
-    if (bullet) {
-      if (!inList) {
-        out.push('<ul>');
-        inList = true;
+
+    // Markdown Table block: header row + `| --- |` separator row
+    if (
+      line.startsWith('|') &&
+      i + 1 < rawLines.length &&
+      /^\|\s*:?-{2,}/.test(rawLines[i + 1].trim())
+    ) {
+      closeList();
+      const parseCells = (row: string) =>
+        row
+          .replace(/^\|/, '')
+          .replace(/\|$/, '')
+          .split('|')
+          .map((c) => inlineFmt(c.trim()));
+
+      const headers = parseCells(line);
+      i += 2; // skip header + separator
+      const bodyRows: string[][] = [];
+      while (i < rawLines.length && rawLines[i].trim().startsWith('|')) {
+        bodyRows.push(parseCells(rawLines[i].trim()));
+        i++;
       }
-      out.push(`<li>${inlineFmt(bullet[1])}</li>`);
-    } else {
-      if (inList) {
-        out.push('</ul>');
-        inList = false;
-      }
-      out.push(`<p>${inlineFmt(line.replace(/^#{1,4}\s+/, ''))}</p>`);
+      i--; // step back one since loop increments
+
+      const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead>`;
+      const tbody = `<tbody>${bodyRows
+        .map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`)
+        .join('')}</tbody>`;
+      out.push(`<table class="sn-table">${thead}${tbody}</table>`);
+      continue;
     }
+
+    // Blockquote (`&gt; ...`) -> `.sn-talk`
+    if (line.startsWith('&gt;')) {
+      closeList();
+      out.push(`<div class="sn-talk">${inlineFmt(line.replace(/^&gt;\s*/, ''))}</div>`);
+      continue;
+    }
+
+    // Unordered list
+    const ulMatch = line.match(/^[-*•]\s+(.+)$/);
+    if (ulMatch) {
+      if (listTag !== 'ul') {
+        closeList();
+        out.push('<ul>');
+        listTag = 'ul';
+      }
+      out.push(`<li>${inlineFmt(ulMatch[1])}</li>`);
+      continue;
+    }
+
+    // Ordered list
+    const olMatch = line.match(/^\d+[.)]\s+(.+)$/);
+    if (olMatch) {
+      if (listTag !== 'ol') {
+        closeList();
+        out.push('<ol>');
+        listTag = 'ol';
+      }
+      out.push(`<li>${inlineFmt(olMatch[1])}</li>`);
+      continue;
+    }
+
+    // Heading -> strong paragraph
+    const hMatch = line.match(/^#{1,4}\s+(.+)$/);
+    if (hMatch) {
+      closeList();
+      out.push(`<p><strong>${inlineFmt(hMatch[1])}</strong></p>`);
+      continue;
+    }
+
+    closeList();
+    out.push(`<p>${inlineFmt(line)}</p>`);
   }
-  if (inList) out.push('</ul>');
+  closeList();
 
   return out
     .join('\n')

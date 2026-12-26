@@ -77,6 +77,7 @@ const imgLightbox = document.getElementById('imgLightbox') as HTMLDivElement;
 const imgLightboxPreview = document.getElementById('imgLightboxPreview') as HTMLImageElement;
 
 const sheetMask = document.getElementById('sheetMask') as HTMLDivElement;
+const distillStatus = document.getElementById('distillStatus') as HTMLSpanElement;
 const btnCloseSheet = document.getElementById('btnCloseSheet') as HTMLButtonElement;
 const btnCancelSheet = document.getElementById('btnCancelSheet') as HTMLButtonElement;
 const btnConfirmPin = document.getElementById('btnConfirmPin') as HTMLButtonElement;
@@ -1352,6 +1353,97 @@ function renderAll(): void {
   chatView.scrollTop = chatView.scrollHeight;
 }
 
+let activeDistillAbort: AbortController | null = null;
+let activeDistillTimer: number | null = null;
+let userManuallyEditedDraft = false;
+let cachedInstantDraft: DistilledNoteDraft | null = null;
+let cachedAiDraft: DistilledNoteDraft | null = null;
+let showingAiDraft = false;
+
+for (const el of [draftBadgeTitle, draftCardTitle, draftSource, draftLead, draftBody]) {
+  el.addEventListener('input', () => {
+    userManuallyEditedDraft = true;
+  });
+}
+
+function stopActiveDistill(): void {
+  if (activeDistillTimer !== null) {
+    clearInterval(activeDistillTimer);
+    activeDistillTimer = null;
+  }
+  if (activeDistillAbort) {
+    activeDistillAbort.abort();
+    activeDistillAbort = null;
+  }
+}
+
+function buildInstantNoteDraft(
+  selectedText: string,
+  question: string,
+  answerMd: string
+): DistilledNoteDraft {
+  const cleanQ = question.replace(/\s+/g, ' ').trim();
+  const cleanSel = selectedText.replace(/\s+/g, ' ').trim();
+
+  // Derive a meaningful short badge title (avoid generic words like "啥玩意，看不懂")
+  const isVagueQ = /^(啥玩意|看不懂|没看懂|什么意思|解释一下|讲讲|说说)[，,。？?!！\s]*/.test(cleanQ);
+  const titleSeed = (!isVagueQ && cleanQ ? cleanQ : cleanSel || cleanQ || '源码便签')
+    .replace(/^[L1-3]+\s*一句话定调[：:]\s*/i, '')
+    .trim();
+  const shortTitle = titleSeed.slice(0, 15) || '源码便签';
+  const cardTitle =
+    !isVagueQ && cleanQ
+      ? cleanQ
+      : cleanSel
+        ? `拆解：${cleanSel.slice(0, 38)}${cleanSel.length > 38 ? '...' : ''}`
+        : shortTitle;
+
+  const srcMatch = answerMd.match(
+    /\b([A-Za-z0-9_./-]+\.(?:java|ts|tsx|js|py|go|rs|cpp|c|xml|yaml|yml|sql|kt)):(\d+(?:-\d+)?)\b/
+  );
+  const sourceBadge = srcMatch ? `${srcMatch[1]}:${srcMatch[2]}` : '';
+
+  const contentLines = answerMd
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('```') && !l.startsWith('|') && !/^---+$/.test(l));
+  const summaryLine =
+    contentLines.find((l) => l.startsWith('>') || /一句话|核心结论|本质/.test(l)) ||
+    contentLines[0] ||
+    '';
+  const cleanSummary = escapeHtml(summaryLine.replace(/^>\s*/, '').replace(/^#{1,4}\s*/, ''))
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+    .slice(0, 220);
+  const leadHtml = cleanSummary
+    ? cleanSummary.startsWith('💡')
+      ? cleanSummary
+      : `💡 一句话破题：${cleanSummary}`
+    : '';
+
+  return {
+    badgeTitle: shortTitle,
+    cardTitle,
+    sourceBadge,
+    leadHtml,
+    bodyHtml: renderMarkdown(answerMd, true)
+  };
+}
+
+function renderDistillTogglePill(): void {
+  if (!cachedAiDraft || !cachedInstantDraft) return;
+  distillStatus.style.display = 'inline-flex';
+  distillStatus.innerHTML = showingAiDraft
+    ? `<span style="color:var(--emerald)">✓</span> AI 已精炼 · <button type="button" id="btnToggleDraftMode">切换完整原版</button>`
+    : `当前为完整原版 · <button type="button" id="btnToggleDraftMode">切回 AI 精炼版</button>`;
+  distillStatus.querySelector('#btnToggleDraftMode')?.addEventListener('click', () => {
+    showingAiDraft = !showingAiDraft;
+    fillDraft(showingAiDraft ? cachedAiDraft! : cachedInstantDraft!);
+    userManuallyEditedDraft = false;
+    renderDistillTogglePill();
+  });
+}
+
 async function openPinSheet(
   question: string,
   answerMd: string,
@@ -1366,28 +1458,47 @@ async function openPinSheet(
     activeAnchor = lastInferredCropAnchor;
   }
 
+  stopActiveDistill();
+  userManuallyEditedDraft = false;
+  cachedAiDraft = null;
+  showingAiDraft = false;
+
+  // 1. 0ms Instant Complete Pre-Fill: all 5 fields (including full HTML body & tables!) are ready immediately!
+  const instantDraft = buildInstantNoteDraft(activeAnchor?.exact || '', question, answerMd);
+  cachedInstantDraft = instantDraft;
+  fillDraft(instantDraft);
+  btnConfirmPin.disabled = false;
+  btnConfirmPin.textContent = '保存并钉入段落';
   sheetMask.classList.add('open');
 
   if (!aiDistill) {
-    const shortTitle = (question || activeAnchor?.exact || '源码便签').slice(0, 15);
-    fillDraft({
-      badgeTitle: shortTitle,
-      cardTitle: question || shortTitle,
-      sourceBadge: '',
-      leadHtml: '',
-      bodyHtml: renderMarkdown(answerMd)
-    });
+    distillStatus.style.display = 'none';
     return;
   }
 
-  draftBadgeTitle.value = '正在提炼便签...';
-  draftBody.value = '请稍候...';
-  btnConfirmPin.disabled = true;
+  // 2. Non-blocking Fast Low-Effort AI Refinement via direct fetch (immune to MV3 30s SW kill!)
+  const ac = new AbortController();
+  activeDistillAbort = ac;
+  const startedAt = Date.now();
+
+  const updateRunningPill = () => {
+    const sec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+    distillStatus.style.display = 'inline-flex';
+    distillStatus.innerHTML = `<span class="spinner"></span> <span>AI 精炼浓缩中 (${sec}s)...</span> <button type="button" id="btnSkipDistill">使用当前完整版</button>`;
+    distillStatus.querySelector('#btnSkipDistill')?.addEventListener('click', () => {
+      stopActiveDistill();
+      distillStatus.style.display = 'none';
+    });
+  };
+  updateRunningPill();
+  activeDistillTimer = window.setInterval(updateRunningPill, 1000);
 
   try {
-    const res = await chrome.runtime.sendMessage({
-      type: 'bridge:distill',
-      payload: {
+    const { baseUrl, headers } = await getBridgeAuthInfo();
+    const resp = await fetch(`${baseUrl}/api/distill`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
         agentId: selectedAgentId,
         proxyOverride,
         templateId: config?.defaultTemplateId,
@@ -1396,24 +1507,38 @@ async function openPinSheet(
         selectedText: activeAnchor?.exact || '',
         question,
         answerMarkdown: answerMd
-      }
+      }),
+      signal: ac.signal
     });
-    if (res?.ok && res.draft) {
-      fillDraft(res.draft as DistilledNoteDraft);
+    const res = await resp.json().catch(() => ({}));
+    if (ac.signal.aborted) return;
+
+    if (resp.ok && res?.ok && res.draft) {
+      const draft = res.draft as DistilledNoteDraft;
+      if (!draft.bodyHtml || draft.bodyHtml.replace(/<[^>]+>/g, '').trim().length < 8) {
+        draft.bodyHtml = instantDraft.bodyHtml;
+      }
+      cachedAiDraft = draft;
+      if (!userManuallyEditedDraft) {
+        showingAiDraft = true;
+        fillDraft(draft);
+      }
+      renderDistillTogglePill();
     } else {
-      throw new Error(res?.error || 'failed');
+      distillStatus.style.display = 'none';
     }
   } catch {
-    const shortTitle = (question || activeAnchor?.exact || '源码便签').slice(0, 15);
-    fillDraft({
-      badgeTitle: shortTitle,
-      cardTitle: question || shortTitle,
-      sourceBadge: '',
-      leadHtml: '',
-      bodyHtml: renderMarkdown(answerMd)
-    });
+    if (!ac.signal.aborted) {
+      distillStatus.style.display = 'none';
+    }
   } finally {
-    btnConfirmPin.disabled = false;
+    if (activeDistillTimer !== null) {
+      clearInterval(activeDistillTimer);
+      activeDistillTimer = null;
+    }
+    if (activeDistillAbort === ac) {
+      activeDistillAbort = null;
+    }
   }
 }
 
@@ -1425,11 +1550,16 @@ function fillDraft(d: DistilledNoteDraft): void {
   draftBody.value = d.bodyHtml || '';
 }
 
-const hideSheet = () => sheetMask.classList.remove('open');
+const hideSheet = () => {
+  stopActiveDistill();
+  distillStatus.style.display = 'none';
+  sheetMask.classList.remove('open');
+};
 btnCloseSheet.addEventListener('click', hideSheet);
 btnCancelSheet.addEventListener('click', hideSheet);
 
 btnConfirmPin.addEventListener('click', async () => {
+  stopActiveDistill();
   await syncActiveTab(true);
   if (!targetFileUrl.startsWith('file://')) {
     alert('当前左侧页面不是本地 file:// HTML 文件，无法直接写回磁盘。');
@@ -1461,16 +1591,19 @@ btnConfirmPin.addEventListener('click', async () => {
   btnConfirmPin.textContent = '写入中...';
 
   try {
-    const res = await chrome.runtime.sendMessage({
-      type: 'bridge:saveHtml',
-      payload: {
+    const { baseUrl, headers } = await getBridgeAuthInfo();
+    const saveResp = await fetch(`${baseUrl}/api/html/save`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
         filePath: targetFileUrl,
         note,
         theme,
         mode
-      }
+      })
     });
-    if (!res?.ok) throw new Error(res?.error || '保存失败');
+    const res = await saveResp.json().catch(() => ({}));
+    if (!saveResp.ok || !res?.ok) throw new Error(res?.error || '保存失败');
 
     if (targetTabId) {
       await chrome.tabs
@@ -1490,12 +1623,13 @@ btnConfirmPin.addEventListener('click', async () => {
   }
 });
 
-function renderMarkdown(md: string): string {
+function renderMarkdown(md: string, forStickyNote = false): string {
   const escaped = escapeHtml(md);
   const codeBlocks: string[] = [];
+  const preClass = forStickyNote ? ' class="sn-diagram"' : '';
   const tokenized = escaped.replace(/```[\w-]*\n([\s\S]*?)```/g, (_m, code) => {
     const idx = codeBlocks.length;
-    codeBlocks.push(`<pre><code>${code.trimEnd()}</code></pre>`);
+    codeBlocks.push(`<pre${preClass}><code>${code.trimEnd()}</code></pre>`);
     return `@@CB_${idx}@@`;
   });
 
@@ -1504,51 +1638,101 @@ function renderMarkdown(md: string): string {
       .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
       .replace(/`([^`\n]+)`/g, '<code>$1</code>');
 
+  const rawLines = tokenized.split(/\r?\n/);
   const out: string[] = [];
-  let inUl = false;
+  let listTag: 'ul' | 'ol' | null = null;
 
-  for (const raw of tokenized.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line) {
-      if (inUl) {
-        out.push('</ul>');
-        inUl = false;
-      }
+  const closeList = () => {
+    if (listTag) {
+      out.push(`</${listTag}>`);
+      listTag = null;
+    }
+  };
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i].trim();
+    if (!line || /^---+$/.test(line)) {
+      closeList();
       continue;
     }
     if (/^@@CB_\d+@@$/.test(line)) {
-      if (inUl) {
-        out.push('</ul>');
-        inUl = false;
-      }
+      closeList();
       out.push(line);
       continue;
     }
+
+    // Markdown Table support (both in chat bubbles and in sticky note .sn-table!)
+    if (
+      line.startsWith('|') &&
+      i + 1 < rawLines.length &&
+      /^\|\s*:?-{2,}/.test(rawLines[i + 1].trim())
+    ) {
+      closeList();
+      const parseRow = (r: string) =>
+        r
+          .replace(/^\|/, '')
+          .replace(/\|$/, '')
+          .split('|')
+          .map((c) => inline(c.trim()));
+
+      const headers = parseRow(line);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < rawLines.length && rawLines[i].trim().startsWith('|')) {
+        rows.push(parseRow(rawLines[i].trim()));
+        i++;
+      }
+      i--;
+
+      const tblCls = forStickyNote ? ' class="sn-table"' : '';
+      const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead>`;
+      const tbody = `<tbody>${rows
+        .map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`)
+        .join('')}</tbody>`;
+      out.push(`<table${tblCls}>${thead}${tbody}</table>`);
+      continue;
+    }
+
+    if (line.startsWith('&gt;')) {
+      closeList();
+      const inner = inline(line.replace(/^&gt;\s*/, ''));
+      out.push(forStickyNote ? `<div class="sn-talk">${inner}</div>` : `<blockquote>${inner}</blockquote>`);
+      continue;
+    }
+
     const h = line.match(/^(#{1,4})\s+(.+)$/);
     if (h) {
-      if (inUl) {
-        out.push('</ul>');
-        inUl = false;
-      }
-      out.push(`<h4>${inline(h[2])}</h4>`);
+      closeList();
+      out.push(forStickyNote ? `<p><strong>${inline(h[2])}</strong></p>` : `<h4>${inline(h[2])}</h4>`);
       continue;
     }
-    const li = line.match(/^[-*•]\s+(.+)$/);
-    if (li) {
-      if (!inUl) {
+
+    const ul = line.match(/^[-*•]\s+(.+)$/);
+    if (ul) {
+      if (listTag !== 'ul') {
+        closeList();
         out.push('<ul>');
-        inUl = true;
+        listTag = 'ul';
       }
-      out.push(`<li>${inline(li[1])}</li>`);
+      out.push(`<li>${inline(ul[1])}</li>`);
       continue;
     }
-    if (inUl) {
-      out.push('</ul>');
-      inUl = false;
+
+    const ol = line.match(/^\d+[.)]\s+(.+)$/);
+    if (ol) {
+      if (listTag !== 'ol') {
+        closeList();
+        out.push('<ol>');
+        listTag = 'ol';
+      }
+      out.push(`<li>${inline(ol[1])}</li>`);
+      continue;
     }
+
+    closeList();
     out.push(`<p>${inline(line)}</p>`);
   }
-  if (inUl) out.push('</ul>');
+  closeList();
 
   return out.join('\n').replace(/@@CB_(\d+)@@/g, (_m, i) => codeBlocks[Number(i)] || '');
 }
