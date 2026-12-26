@@ -1,13 +1,15 @@
 {
   "manifest_version": 3,
-  "name": "PinAgent — HTML × Local CLI Agent Sticky Notes",
-  "version": "0.2.0",
-  "description": "Select text on any local HTML page, chat with local CLI agents in Chrome's native right Side Panel, and pin self-contained sticky notes.",
+  "name": "PinAgent",
+  "version": "0.3.0",
+  "description": "Select text on any local HTML page, chat with persistent local CLI agents in Chrome's native Side Panel, and pin self-contained sticky notes.",
   "permissions": [
     "storage",
     "activeTab",
     "tabs",
-    "sidePanel"
+    "sidePanel",
+    "contextMenus",
+    "scripting"
   ],
   "host_permissions": [
     "http://127.0.0.1/*",
@@ -28,21 +30,23 @@
     "default_title": "打开 PinAgent 右侧边栏",
     "default_icon": {
       "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
       "48": "icons/icon48.png",
+      "64": "icons/icon64.png",
       "128": "icons/icon128.png"
     }
   },
   "icons": {
     "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
     "48": "icons/icon48.png",
+    "64": "icons/icon64.png",
     "128": "icons/icon128.png"
   },
   "content_scripts": [
     {
       "matches": [
-        "file:///*.html",
-        "file:///*.htm",
-        "file:///*.HTML",
+        "file:///*",
         "http://localhost/*",
         "http://127.0.0.1/*"
       ],

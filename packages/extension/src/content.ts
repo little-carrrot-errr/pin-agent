@@ -16,7 +16,11 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
  */
 (function initPinAgentContentScript() {
   if ((window as any).__PIN_AGENT_CONTENT_LOADED__) return;
+  if (document.contentType && !document.contentType.includes('html')) return;
   (window as any).__PIN_AGENT_CONTENT_LOADED__ = true;
+
+  // Clean up any orphaned Shadow DOM host left over from before an extension reload
+  document.getElementById('pin-agent-ext-host')?.remove();
 
   document.documentElement.dataset.pinAgentExt = 'active';
 
@@ -207,7 +211,7 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
       const target = e.target as HTMLElement | null;
       if (!target) return;
       const candidate = target.closest(
-        'li, p, pre, table, blockquote, .qa-layer, h2, h3'
+        'li, p, pre, table, blockquote, .qa-layer, .pillar-best, .pillar-bagu, details, h2, h3'
       ) as HTMLElement | null;
       if (!candidate || candidate.closest('#pin-agent-dock, .pa-sticky-note, .sticky-note')) {
         pickerFrame.style.display = 'none';
@@ -458,6 +462,40 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
   });
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg?.type === 'pin-agent:ping') {
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (msg?.type === 'pin-agent:capture-selection') {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+        const text = sel.toString().replace(/\s+/g, ' ').trim();
+        if (text) {
+          const range = sel.getRangeAt(0);
+          pendingRange = range.cloneRange();
+          const containerEl =
+            (range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+              ? (range.commonAncestorContainer as Element)
+              : range.commonAncestorContainer.parentElement) || document.body;
+          const block =
+            containerEl.closest('li, p, .qa-layer, .pillar-best, blockquote, td, section, article') ||
+            containerEl;
+          pendingContextPayload = {
+            fileUrl: location.href,
+            pageTitle: document.title,
+            sectionHeading: findNearestHeading(block),
+            surroundingText: (block.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 600),
+            anchor: buildTextQuoteAnchor(range, text)
+          };
+          sendResponse({ ok: true, context: pendingContextPayload });
+          return false;
+        }
+      }
+      sendResponse({ ok: false });
+      return false;
+    }
+
     if (msg?.type === 'pin-agent:start-picker') {
       setPickerMode(!pickerActive);
       sendResponse({ ok: true, active: pickerActive });

@@ -1,4 +1,6 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
 import readline from 'node:readline';
 import {
   BUILTIN_TEMPLATES,
@@ -12,7 +14,8 @@ import {
 import {
   SHELL_STDOUT_SENTINEL,
   buildShellWrappedSpawn,
-  resolveProxyForAgent
+  resolveProxyForAgent,
+  type ResolvedProxyExecution
 } from './proxy.js';
 
 export interface BuiltCliInvocation {
@@ -20,30 +23,112 @@ export interface BuiltCliInvocation {
   args: string[];
   stdinText?: string;
   cwd?: string;
+  persistentKind?: 'agy-stream' | 'claude-stream';
 }
 
-export function composeContextualPrompt(req: ChatTurnRequest, readOnly = true): string {
+export function resolveCwdForTurn(
+  workspacePaths: string[],
+  htmlFilePath?: string
+): string {
+  if (workspacePaths.length > 0) return workspacePaths[0];
+  if (htmlFilePath) {
+    try {
+      const pathname = htmlFilePath.startsWith('file://')
+        ? decodeURIComponent(new URL(htmlFilePath).pathname)
+        : htmlFilePath;
+      const dir = path.dirname(pathname);
+      if (dir && path.isAbsolute(dir)) return dir;
+    } catch {
+      // fall through
+    }
+  }
+  return os.tmpdir();
+}
+
+export function composeContextualPrompt(
+  req: ChatTurnRequest,
+  opts: { readOnly: boolean; hasRepo: boolean; isFollowupTurnInSameProcess: boolean }
+): string {
   const ctx = req.htmlContext;
-  const roGuard = readOnly
-    ? '\n（注意：当前处于只读阅读考证模式，请仅读取/检索源码与回答问题，严禁修改、创建或删除任何本地文件。）\n'
+  const roGuard = opts.readOnly
+    ? opts.hasRepo
+      ? '（只读考证模式：请结合关联代码仓库检索真实源码并给出文件名与行号依据，严禁修改任何文件。）'
+      : '（当前未绑定外部代码仓库：请直接基于选中的 HTML 段落内容与技术原理作答，不要在无关目录盲目搜索源码文件，严禁修改任何文件。）'
     : '';
 
   if (!ctx || (!ctx.selectedText && !ctx.surroundingText)) {
-    return roGuard ? `${roGuard}\n${req.prompt}` : req.prompt;
+    return opts.isFollowupTurnInSameProcess || !roGuard
+      ? req.prompt
+      : `${roGuard}\n\n${req.prompt}`;
   }
+
   const parts: string[] = [];
-  parts.push('【阅读上下文（来自本地 HTML 知识页）】');
-  if (ctx.pageTitle) parts.push(`- 页面标题：${ctx.pageTitle}`);
+  parts.push(
+    opts.isFollowupTurnInSameProcess
+      ? '【新选中的 HTML 页面片段】'
+      : '【阅读上下文（来自本地 HTML 知识页）】'
+  );
+  if (!opts.isFollowupTurnInSameProcess && ctx.pageTitle) {
+    parts.push(`- 页面标题：${ctx.pageTitle}`);
+  }
   if (ctx.sectionHeading) parts.push(`- 所在章节：${ctx.sectionHeading}`);
-  if (ctx.selectedText) parts.push(`- 划词选中片段：\n"""\n${ctx.selectedText}\n"""`);
-  if (ctx.surroundingText && ctx.surroundingText !== ctx.selectedText) {
+  if (ctx.selectedText) parts.push(`- 划词片段：\n"""\n${ctx.selectedText}\n"""`);
+  if (!opts.isFollowupTurnInSameProcess && ctx.surroundingText && ctx.surroundingText !== ctx.selectedText) {
     parts.push(`- 所在段落上下文：\n"""\n${ctx.surroundingText}\n"""`);
   }
-  parts.push(
-    `\n请结合当前关联的本地代码仓库（如有）核实真实源码实现细节（尽量给出具体文件名与行号依据），准确回答下面这个问题：${roGuard}`
-  );
-  parts.push(req.prompt);
+  if (roGuard) parts.push(`\n${roGuard}`);
+  parts.push(`\n问题：${req.prompt}`);
   return parts.join('\n');
+}
+
+export function supportsPersistentStream(agent: AgentProfile): 'agy-stream' | 'claude-stream' | null {
+  if (agent.protocol === 'custom-template') return null;
+  const id = agent.id.toLowerCase();
+  const cmdBase = agent.command.split(/[\\/]/).pop()?.toLowerCase() || id;
+  if (cmdBase === 'agy' || id === 'agy') return 'agy-stream';
+  if (cmdBase === 'claude' || id === 'claude' || id === 'cc') return 'claude-stream';
+  return null;
+}
+
+export function buildPersistentCliInvocation(
+  agent: AgentProfile,
+  kind: 'agy-stream' | 'claude-stream',
+  workspacePaths: string[],
+  readOnly: boolean,
+  cwd: string,
+  resumeSessionId?: string
+): BuiltCliInvocation {
+  if (kind === 'agy-stream') {
+    const args: string[] = [
+      '--input-format=stream-json',
+      '--output-format=stream-json',
+      '--disable-slash-commands'
+    ];
+    if (agent.model) args.push(`--model=${agent.model}`);
+    for (const dir of workspacePaths) {
+      args.push('--add-dir', dir);
+    }
+    if (resumeSessionId) args.push(`--resume=${resumeSessionId}`);
+    return { command: agent.command, args, cwd, persistentKind: kind };
+  }
+
+  // claude-stream
+  const args: string[] = [
+    '-p',
+    '--verbose',
+    '--include-partial-messages',
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json'
+  ];
+  if (readOnly) args.push('--permission-mode', 'plan');
+  if (agent.model) args.push('--model', agent.model);
+  for (const dir of workspacePaths) {
+    args.push('--add-dir', dir);
+  }
+  if (resumeSessionId) args.push('--resume', resumeSessionId);
+  return { command: agent.command, args, cwd, persistentKind: kind };
 }
 
 export function buildCliInvocation(
@@ -51,9 +136,10 @@ export function buildCliInvocation(
   fullPrompt: string,
   workspacePaths: string[],
   readOnly: boolean,
-  sessionId?: string
+  sessionId?: string,
+  fallbackCwd?: string
 ): BuiltCliInvocation {
-  const primaryCwd = workspacePaths[0] || process.cwd();
+  const primaryCwd = workspacePaths[0] || fallbackCwd || process.cwd();
   const id = agent.id.toLowerCase();
   const cmdBase = agent.command.split(/[\\/]/).pop()?.toLowerCase() || id;
 
@@ -76,16 +162,9 @@ export function buildCliInvocation(
     };
   }
 
-  // 1. Antigravity CLI (`agy`)
-  // IMPORTANT:
-  // - All flags MUST precede `-p=<prompt>`.
-  // - Omit `--mode=auto` because certain accounts warn "--mode auto is not available for this account".
-  // - Enforce read-only safety via contextual prompt instruction while keeping native default execution mode.
+  // 1. Antigravity CLI (`agy`) one-shot mode (used for standalone distill/verify when no dialogId)
   if (cmdBase === 'agy' || id === 'agy') {
-    const args: string[] = [
-      '--output-format=stream-json',
-      '--disable-slash-commands'
-    ];
+    const args: string[] = ['--output-format=stream-json', '--disable-slash-commands'];
     if (agent.model) args.push(`--model=${agent.model}`);
     for (const dir of workspacePaths) {
       args.push('--add-dir', dir);
@@ -95,7 +174,7 @@ export function buildCliInvocation(
     return { command: agent.command, args, cwd: primaryCwd };
   }
 
-  // 2. Claude Code (`claude` / `cc`)
+  // 2. Claude Code (`claude` / `cc`) one-shot mode
   if (cmdBase === 'claude' || id === 'claude' || id === 'cc') {
     const args: string[] = [
       '-p',
@@ -104,9 +183,7 @@ export function buildCliInvocation(
       '--output-format',
       'stream-json'
     ];
-    if (readOnly) {
-      args.push('--permission-mode', 'plan');
-    }
+    if (readOnly) args.push('--permission-mode', 'plan');
     if (agent.model) args.push('--model', agent.model);
     for (const dir of workspacePaths) {
       args.push('--add-dir', dir);
@@ -145,7 +222,6 @@ export function buildCliInvocation(
     return { command: agent.command, args, stdinText: fullPrompt, cwd: primaryCwd };
   }
 
-  // Generic fallback: pass prompt over stdin
   return {
     command: agent.command,
     args: agent.argsTemplate || [],
@@ -158,18 +234,44 @@ export interface StreamParserState {
   emittedIncrementalDelta: boolean;
   fullText: string;
   sessionId?: string;
+  turnDone?: boolean;
+}
+
+function summarizeToolParameters(params?: Record<string, any>): string | undefined {
+  if (!params || typeof params !== 'object') return undefined;
+  const p =
+    params.Path ||
+    params.file_path ||
+    params.path ||
+    params.DirectoryPath ||
+    params.SearchPath;
+  if (typeof p === 'string') {
+    const shortPath = p.split(/[\\/]/).slice(-2).join('/');
+    if (params.StartLine && params.EndLine) {
+      return `${shortPath}:${params.StartLine}-${params.EndLine}`;
+    }
+    if (params.Query || params.Pattern) {
+      return `${shortPath} · "${String(params.Query || params.Pattern).slice(0, 36)}"`;
+    }
+    return shortPath;
+  }
+  const q = params.Query || params.query || params.Pattern || params.pattern;
+  if (typeof q === 'string') return `"${q.slice(0, 48)}"`;
+  const cmd = params.CommandLine || params.command;
+  if (typeof cmd === 'string') return cmd.slice(0, 56);
+  const firstVal = Object.values(params).find((v) => typeof v === 'string');
+  return typeof firstVal === 'string' ? firstVal.slice(0, 48) : undefined;
 }
 
 /**
  * Normalizes NDJSON lines from agy, Claude Code, OpenCode, Gemini CLI, Codex, or plain-text CLIs
- * into unified `ChatStreamEvent` events.
+ * into unified `ChatStreamEvent` events while marking `state.turnDone = true` when a turn finishes.
  */
 export function parseCliOutputLine(line: string, state: StreamParserState): ChatStreamEvent[] {
   const trimmed = line.trim();
   if (!trimmed) return [];
 
   if (!trimmed.startsWith('{')) {
-    // Plain text CLI output fallback (ignore noisy shell init banners if any)
     state.fullText += (state.fullText ? '\n' : '') + line;
     return [{ type: 'delta', text: (state.emittedIncrementalDelta ? '\n' : '') + line }];
   }
@@ -184,7 +286,7 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
 
   const events: ChatStreamEvent[] = [];
 
-  // Capture session/conversation ID across CLIs (including nested agy step_update / result objects)
+  // Capture session/conversation ID across CLIs
   const sid =
     obj.session_id ||
     obj.sessionId ||
@@ -199,37 +301,68 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
     events.push({ type: 'session', sessionId: sid });
   }
 
-  // 0. Antigravity CLI (`agy --output-format=stream-json`) native events (`event: "init" | "step_update" | "result"`)
+  // 0. Antigravity CLI (`agy --output-format=stream-json`) native events (`init` | `step_update` | `result`)
   if (typeof obj.event === 'string') {
+    if (obj.event === 'init') {
+      events.push({ type: 'status', label: 'CLI 会话已就绪，开始处理提问...' });
+      return events;
+    }
+
     if (obj.event === 'step_update' && obj.step_update) {
       const su = obj.step_update;
+      const stepType = String(su.step_type || su.stepType || '');
+
+      if (stepType === 'user_input' && su.state === 'DONE') {
+        events.push({ type: 'status', label: '已接收上下文，模型正在思考...' });
+      }
+
       const thinkDelta = su.thinking_delta ?? su.thinkingDelta ?? su.thinking;
       if (typeof thinkDelta === 'string' && thinkDelta) {
         events.push({ type: 'thought', delta: thinkDelta });
       }
+
       const textDelta = su.text_delta ?? su.textDelta;
       if (typeof textDelta === 'string' && textDelta) {
         state.emittedIncrementalDelta = true;
         state.fullText += textDelta;
         events.push({ type: 'delta', text: textDelta });
-      }
-      const stepType = String(su.step_type || su.stepType || '');
-      if (
-        stepType &&
-        stepType !== 'user_input' &&
-        stepType !== 'agent_response' &&
-        su.state === 'ACTIVE'
+      } else if (
+        stepType === 'agent_response' &&
+        su.state === 'DONE' &&
+        su.usage?.thinking_tokens
       ) {
-        const target =
-          typeof su.target === 'string'
-            ? su.target
-            : su.view_file?.path || su.search_directory?.query || su.find_file?.pattern;
         events.push({
-          type: 'tool',
-          name: stepType,
-          summary: typeof target === 'string' ? target : undefined
+          type: 'status',
+          label: `推理步完成 (${Number(su.duration_seconds || 0).toFixed(1)}s · 思考 ${su.usage.thinking_tokens} tokens)`
         });
       }
+
+      // Rich tool call parsing (`tool_name` + `tool_info.parameters` + `tool_info.output`)
+      if (stepType && stepType !== 'user_input' && stepType !== 'agent_response') {
+        const realToolName = String(su.tool_name || su.tool_info?.name || stepType);
+        const paramSummary =
+          summarizeToolParameters(su.tool_info?.parameters) ||
+          (typeof su.target === 'string' ? su.target : undefined);
+
+        if (su.state === 'ACTIVE') {
+          events.push({
+            type: 'tool',
+            name: realToolName,
+            state: 'start',
+            summary: paramSummary
+          });
+        } else if (su.state === 'DONE') {
+          events.push({
+            type: 'tool',
+            name: realToolName,
+            state: 'done',
+            summary: paramSummary,
+            output: typeof su.tool_info?.output === 'string' ? su.tool_info.output : undefined,
+            durationSec: typeof su.duration_seconds === 'number' ? su.duration_seconds : undefined
+          });
+        }
+      }
+
       const errMsg = su.error_message ?? su.errorMessage;
       if (typeof errMsg === 'string' && errMsg) {
         events.push({ type: 'error', message: errMsg });
@@ -238,6 +371,7 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
     }
 
     if (obj.event === 'result' && obj.result && typeof obj.result === 'object') {
+      state.turnDone = true;
       const r = obj.result;
       if ((r.status === 'ERROR' || r.finished_reason === 'error') && r.error) {
         events.push({ type: 'error', message: String(r.error) });
@@ -251,7 +385,7 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
     }
   }
 
-  // 1. Anthropic / Claude Code / agy `stream_event` incremental deltas
+  // 1. Anthropic / Claude Code `stream_event` incremental deltas
   if (obj.type === 'stream_event' && obj.event) {
     const ev = obj.event;
     if (ev.type === 'content_block_delta' && ev.delta) {
@@ -267,12 +401,16 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
       }
     }
     if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
-      events.push({ type: 'tool', name: ev.content_block.name || 'tool' });
+      events.push({
+        type: 'tool',
+        name: ev.content_block.name || 'tool',
+        state: 'start'
+      });
       return events;
     }
   }
 
-  // 2. Direct `content_block_delta` / `delta` / Gemini `message` chunks
+  // 2. Direct `content_block_delta` / Gemini `message` chunks
   if (obj.type === 'content_block_delta' && obj.delta?.text) {
     state.emittedIncrementalDelta = true;
     state.fullText += obj.delta.text;
@@ -289,7 +427,7 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
     return events;
   }
 
-  // 3. OpenCode JSON events (`type: "text"` with `part.text`, `type: "tool_use"`)
+  // 3. OpenCode JSON events
   if (obj.type === 'text' && typeof obj.part?.text === 'string') {
     state.emittedIncrementalDelta = true;
     state.fullText += obj.part.text;
@@ -300,12 +438,13 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
     events.push({
       type: 'tool',
       name: obj.name || obj.part?.tool || 'tool',
-      summary: typeof obj.input?.path === 'string' ? obj.input.path : undefined
+      state: 'start',
+      summary: summarizeToolParameters(obj.input || obj.part?.state?.input)
     });
     return events;
   }
 
-  // 4. Codex JSON events (`item.completed` with `agent_message`)
+  // 4. Codex JSON events
   if (obj.type === 'item.completed' && obj.item) {
     if (obj.item.type === 'agent_message' && typeof obj.item.text === 'string') {
       state.emittedIncrementalDelta = true;
@@ -314,21 +453,25 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
       return events;
     }
     if (obj.item.type === 'command_execution' && obj.item.command) {
-      events.push({ type: 'tool', name: 'command', summary: obj.item.command });
+      events.push({
+        type: 'tool',
+        name: 'command',
+        state: 'done',
+        summary: obj.item.command
+      });
       return events;
     }
   }
 
-  // 5. Complete assistant message block (Claude / agy non-partial stream-json)
+  // 5. Complete assistant message block (Claude Code)
   if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
     for (const block of obj.message.content) {
       if (block.type === 'tool_use') {
-        const target =
-          block.input?.file_path || block.input?.path || block.input?.pattern || block.input?.command;
         events.push({
           type: 'tool',
           name: block.name || 'tool',
-          summary: typeof target === 'string' ? target : undefined
+          state: 'start',
+          summary: summarizeToolParameters(block.input)
         });
       } else if (block.type === 'thinking' && typeof block.thinking === 'string') {
         events.push({ type: 'thought', delta: block.thinking });
@@ -340,8 +483,9 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
     return events;
   }
 
-  // 6. Final `result` event fallback (if CLI only emitted final result without incremental chunks)
+  // 6. Final `result` event (Claude Code / Gemini)
   if (obj.type === 'result') {
+    state.turnDone = true;
     if (obj.is_error && typeof obj.result === 'string') {
       events.push({ type: 'error', message: obj.result });
       return events;
@@ -354,6 +498,357 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
   }
 
   return events;
+}
+
+// ============================================================================
+// Persistent Live CLI Session Pool (Keeps ONE CLI process alive per chat dialog!)
+// ============================================================================
+
+interface ActiveTurnHandler {
+  state: StreamParserState;
+  onEvent: (ev: ChatStreamEvent) => void;
+  resolve: (res: { fullText: string; sessionId?: string }) => void;
+  reject: (err: Error) => void;
+}
+
+interface PersistentCliSession {
+  dialogId: string;
+  fingerprint: string;
+  kind: 'agy-stream' | 'claude-stream';
+  agentId: string;
+  child: ChildProcessWithoutNullStreams;
+  proxyExec: ResolvedProxyExecution;
+  commandPreview: string;
+  sessionId?: string;
+  turnCount: number;
+  lastSelectedQuote?: string;
+  sawShellSentinel: boolean;
+  activeTurn: ActiveTurnHandler | null;
+  idleTimer: NodeJS.Timeout;
+  dead: boolean;
+}
+
+const SESSION_IDLE_TTL_MS = 30 * 60 * 1000; // 30 minutes idle keep-alive
+const persistentSessions = new Map<string, PersistentCliSession>();
+
+export function closePersistentDialogSession(dialogId: string): boolean {
+  const sess = persistentSessions.get(dialogId);
+  if (!sess) return false;
+  persistentSessions.delete(dialogId);
+  clearTimeout(sess.idleTimer);
+  sess.dead = true;
+  try {
+    sess.child.stdin.end();
+  } catch {
+    // ignore
+  }
+  try {
+    sess.child.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+  return true;
+}
+
+export function closeAllPersistentSessions(): void {
+  for (const id of Array.from(persistentSessions.keys())) {
+    closePersistentDialogSession(id);
+  }
+}
+
+export function getActivePersistentSessionsInfo(): {
+  dialogId: string;
+  agentId: string;
+  pid?: number;
+  sessionId?: string;
+  turnCount: number;
+}[] {
+  return Array.from(persistentSessions.values()).map((s) => ({
+    dialogId: s.dialogId,
+    agentId: s.agentId,
+    pid: s.child.pid,
+    sessionId: s.sessionId,
+    turnCount: s.turnCount
+  }));
+}
+
+function touchIdleTimer(sess: PersistentCliSession): void {
+  clearTimeout(sess.idleTimer);
+  sess.idleTimer = setTimeout(() => {
+    closePersistentDialogSession(sess.dialogId);
+  }, SESSION_IDLE_TTL_MS);
+  sess.idleTimer.unref?.();
+}
+
+function spawnPersistentSession(
+  dialogId: string,
+  fingerprint: string,
+  agent: AgentProfile,
+  kind: 'agy-stream' | 'claude-stream',
+  invocation: BuiltCliInvocation,
+  proxyExec: ResolvedProxyExecution,
+  initialSessionId?: string
+): PersistentCliSession {
+  const spawnSpec = proxyExec.shellInitCommand
+    ? buildShellWrappedSpawn(invocation.command, invocation.args, proxyExec.shellInitCommand)
+    : { file: invocation.command, args: invocation.args };
+
+  const child = spawn(spawnSpec.file, spawnSpec.args, {
+    cwd: invocation.cwd || os.tmpdir(),
+    env: proxyExec.env,
+    stdio: ['pipe', 'pipe', 'pipe']
+  });
+
+  const previewArgs = invocation.args
+    .slice(0, 6)
+    .map((a) => (a.length > 48 ? `${a.slice(0, 45)}...` : a))
+    .join(' ');
+
+  const sess: PersistentCliSession = {
+    dialogId,
+    fingerprint,
+    kind,
+    agentId: agent.id,
+    child,
+    proxyExec,
+    commandPreview: `${invocation.command} ${previewArgs}`,
+    sessionId: initialSessionId,
+    turnCount: 0,
+    sawShellSentinel: !proxyExec.shellInitCommand,
+    activeTurn: null,
+    idleTimer: setTimeout(() => {}, SESSION_IDLE_TTL_MS),
+    dead: false
+  };
+  touchIdleTimer(sess);
+
+  const rl = readline.createInterface({ input: child.stdout });
+  rl.on('line', (line) => {
+    if (!sess.sawShellSentinel) {
+      if (line.includes(SHELL_STDOUT_SENTINEL)) {
+        sess.sawShellSentinel = true;
+      }
+      return;
+    }
+
+    const active = sess.activeTurn;
+    if (!active) return;
+
+    if (line.trim()) {
+      active.onEvent({ type: 'raw', stream: 'stdout', line });
+    }
+
+    const parsed = parseCliOutputLine(line, active.state);
+    if (active.state.sessionId) {
+      sess.sessionId = active.state.sessionId;
+    }
+    for (const ev of parsed) {
+      active.onEvent(ev);
+    }
+
+    if (active.state.turnDone) {
+      sess.activeTurn = null;
+      touchIdleTimer(sess);
+      active.onEvent({
+        type: 'done',
+        fullText: active.state.fullText,
+        sessionId: sess.sessionId
+      });
+      active.resolve({
+        fullText: active.state.fullText,
+        sessionId: sess.sessionId
+      });
+    }
+  });
+
+  const rlErr = readline.createInterface({ input: child.stderr });
+  rlErr.on('line', (errLine) => {
+    const trimmed = errLine.trim();
+    if (!trimmed) return;
+    const active = sess.activeTurn;
+    if (active) {
+      active.onEvent({ type: 'raw', stream: 'stderr', line: trimmed });
+      if (/^(error:|Error:|AGY_ERROR:)/i.test(trimmed)) {
+        active.onEvent({ type: 'error', message: trimmed });
+      }
+    }
+  });
+
+  child.on('error', (err) => {
+    sess.dead = true;
+    persistentSessions.delete(dialogId);
+    clearTimeout(sess.idleTimer);
+    const active = sess.activeTurn;
+    if (active) {
+      sess.activeTurn = null;
+      active.onEvent({ type: 'error', message: `启动 CLI 失败 (${agent.command}): ${err.message}` });
+      active.reject(err);
+    }
+  });
+
+  child.on('close', (code) => {
+    sess.dead = true;
+    persistentSessions.delete(dialogId);
+    clearTimeout(sess.idleTimer);
+    const active = sess.activeTurn;
+    if (active) {
+      sess.activeTurn = null;
+      if (code !== 0 && !active.state.fullText) {
+        const msg = `CLI 进程退出 (code=${code})`;
+        active.onEvent({ type: 'error', message: msg });
+        active.reject(new Error(msg));
+      } else {
+        active.onEvent({
+          type: 'done',
+          fullText: active.state.fullText,
+          sessionId: sess.sessionId
+        });
+        active.resolve({ fullText: active.state.fullText, sessionId: sess.sessionId });
+      }
+    }
+  });
+
+  persistentSessions.set(dialogId, sess);
+  return sess;
+}
+
+async function runPersistentTurn(
+  config: PinAgentConfig,
+  agent: AgentProfile,
+  kind: 'agy-stream' | 'claude-stream',
+  req: ChatTurnRequest,
+  workspacePaths: string[],
+  readOnly: boolean,
+  onEvent: (event: ChatStreamEvent) => void,
+  signal?: AbortSignal
+): Promise<{ fullText: string; sessionId?: string }> {
+  const dialogId = req.dialogId!;
+  const proxyExec = await resolveProxyForAgent(config, agent, req.proxyOverride);
+  const cwd = resolveCwdForTurn(workspacePaths, req.htmlContext?.filePath);
+  const fingerprint = `${agent.id}::${proxyExec.effectiveMode}::${proxyExec.proxyActive}::${workspacePaths.join(',')}::${readOnly}`;
+
+  let sess = persistentSessions.get(dialogId);
+  let reusedProcess = false;
+
+  // If existing session has a different agent/repo/proxy config or is busy/dead, recycle it cleanly
+  if (sess && (sess.dead || sess.fingerprint !== fingerprint || sess.activeTurn !== null)) {
+    closePersistentDialogSession(dialogId);
+    sess = undefined;
+  }
+
+  if (sess) {
+    reusedProcess = true;
+  } else {
+    const inv = buildPersistentCliInvocation(
+      agent,
+      kind,
+      workspacePaths,
+      readOnly,
+      cwd,
+      req.sessionId
+    );
+    sess = spawnPersistentSession(
+      dialogId,
+      fingerprint,
+      agent,
+      kind,
+      inv,
+      proxyExec,
+      req.sessionId
+    );
+  }
+
+  // Only include selected quote header if it's Turn 1 OR the user selected a DIFFERENT quote on the page!
+  const currentQuote = req.htmlContext?.selectedText || '';
+  const quoteChanged = Boolean(currentQuote && currentQuote !== sess.lastSelectedQuote);
+  if (currentQuote) sess.lastSelectedQuote = currentQuote;
+
+  const promptForThisTurn = composeContextualPrompt(
+    {
+      ...req,
+      htmlContext: !reusedProcess || quoteChanged ? req.htmlContext : undefined
+    },
+    {
+      readOnly,
+      hasRepo: workspacePaths.length > 0,
+      isFollowupTurnInSameProcess: reusedProcess
+    }
+  );
+
+  sess.turnCount += 1;
+  touchIdleTimer(sess);
+
+  onEvent({
+    type: 'meta',
+    agentId: agent.id,
+    pid: sess.child.pid,
+    reusedProcess,
+    proxyActive: sess.proxyExec.proxyActive,
+    proxyDetail: sess.proxyExec.proxyDetail,
+    commandPreview: reusedProcess
+      ? `[复用常驻进程 PID ${sess.child.pid} · 第 ${sess.turnCount} 轮] ${sess.commandPreview}`
+      : `[新建常驻进程 PID ${sess.child.pid}] ${sess.commandPreview}`
+  });
+
+  if (sess.sessionId) {
+    onEvent({ type: 'session', sessionId: sess.sessionId });
+  }
+
+  return new Promise((resolve, reject) => {
+    const activeSess = sess!;
+    const state: StreamParserState = {
+      emittedIncrementalDelta: false,
+      fullText: '',
+      sessionId: activeSess.sessionId,
+      turnDone: false
+    };
+
+    const onAbort = () => {
+      // Aborting mid-turn terminates the subprocess so partial state never corrupts next turn;
+      // `activeSess.sessionId` is preserved on the client so next message seamlessly `--resume`s!
+      const partialText = state.fullText;
+      const savedSid = activeSess.sessionId;
+      activeSess.activeTurn = null;
+      closePersistentDialogSession(dialogId);
+      onEvent({ type: 'done', fullText: partialText, sessionId: savedSid });
+      resolve({ fullText: partialText, sessionId: savedSid });
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    activeSess.activeTurn = {
+      state,
+      onEvent,
+      resolve: (r) => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve(r);
+      },
+      reject: (e) => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(e);
+      }
+    };
+
+    const wirePayload =
+      kind === 'agy-stream'
+        ? JSON.stringify({
+            event: 'user',
+            message: { role: 'user', content: promptForThisTurn }
+          })
+        : JSON.stringify({
+            type: 'user',
+            message: { role: 'user', content: promptForThisTurn }
+          });
+
+    activeSess.child.stdin.write(wirePayload + '\n', (err) => {
+      if (err) {
+        signal?.removeEventListener('abort', onAbort);
+        activeSess.activeTurn = null;
+        closePersistentDialogSession(dialogId);
+        onEvent({ type: 'error', message: `写入常驻 CLI stdin 失败: ${err.message}` });
+        reject(err);
+      }
+    });
+  });
 }
 
 export async function runAgentChatStream(
@@ -369,10 +864,43 @@ export async function runAgentChatStream(
 
   const workspacePaths = resolveWorkspacePaths(config, req.repoAliases);
   const readOnly = req.readOnly ?? agent.readOnlyDefault ?? true;
-  const fullPrompt = req.sessionId
-    ? composeContextualPrompt({ ...req, htmlContext: req.htmlContext?.selectedText ? req.htmlContext : undefined }, readOnly)
-    : composeContextualPrompt(req, readOnly);
-  const invocation = buildCliInvocation(agent, fullPrompt, workspacePaths, readOnly, req.sessionId);
+
+  // Use persistent live CLI process whenever `dialogId` is present and CLI supports stream-json stdio!
+  const persistentKind = req.dialogId ? supportsPersistentStream(agent) : null;
+  if (req.dialogId && persistentKind) {
+    return runPersistentTurn(
+      config,
+      agent,
+      persistentKind,
+      req,
+      workspacePaths,
+      readOnly,
+      onEvent,
+      signal
+    );
+  }
+
+  // Fallback one-shot execution (for standalone distill / verify / CLIs without stream-json stdin)
+  const fallbackCwd = resolveCwdForTurn(workspacePaths, req.htmlContext?.filePath);
+  const fullPrompt = composeContextualPrompt(
+    {
+      ...req,
+      htmlContext: req.sessionId && !req.htmlContext?.selectedText ? undefined : req.htmlContext
+    },
+    {
+      readOnly,
+      hasRepo: workspacePaths.length > 0,
+      isFollowupTurnInSameProcess: Boolean(req.sessionId)
+    }
+  );
+  const invocation = buildCliInvocation(
+    agent,
+    fullPrompt,
+    workspacePaths,
+    readOnly,
+    req.sessionId,
+    fallbackCwd
+  );
   const proxyExec = await resolveProxyForAgent(config, agent, req.proxyOverride);
 
   const spawnSpec = proxyExec.shellInitCommand
@@ -384,19 +912,21 @@ export async function runAgentChatStream(
     .map((a) => (a.length > 48 ? `${a.slice(0, 45)}...` : a))
     .join(' ');
 
-  onEvent({
-    type: 'meta',
-    agentId: agent.id,
-    proxyActive: proxyExec.proxyActive,
-    proxyDetail: proxyExec.proxyDetail,
-    commandPreview: `${invocation.command} ${previewArgs}`
-  });
-
   return new Promise((resolve, reject) => {
     const child = spawn(spawnSpec.file, spawnSpec.args, {
-      cwd: invocation.cwd || process.cwd(),
+      cwd: invocation.cwd || fallbackCwd,
       env: proxyExec.env,
       stdio: ['pipe', 'pipe', 'pipe']
+    });
+
+    onEvent({
+      type: 'meta',
+      agentId: agent.id,
+      pid: child.pid,
+      reusedProcess: false,
+      proxyActive: proxyExec.proxyActive,
+      proxyDetail: proxyExec.proxyDetail,
+      commandPreview: `${invocation.command} ${previewArgs}`
     });
 
     const state: StreamParserState = {
@@ -425,6 +955,9 @@ export async function runAgentChatStream(
         }
         return;
       }
+      if (line.trim()) {
+        onEvent({ type: 'raw', stream: 'stdout', line });
+      }
       const parsed = parseCliOutputLine(line, state);
       for (const ev of parsed) {
         onEvent(ev);
@@ -432,7 +965,11 @@ export async function runAgentChatStream(
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
-      stderrBuf += chunk.toString('utf8');
+      const str = chunk.toString('utf8');
+      stderrBuf += str;
+      for (const l of str.split(/\r?\n/)) {
+        if (l.trim()) onEvent({ type: 'raw', stream: 'stderr', line: l.trim() });
+      }
     });
 
     child.on('error', (err) => {
@@ -558,7 +1095,6 @@ export function simpleMarkdownToHtml(md: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
 
-  // Code blocks
   const blocks: string[] = [];
   const withPlaceholders = escaped.replace(/```[\w-]*\n([\s\S]*?)```/g, (_m, code) => {
     const idx = blocks.length;

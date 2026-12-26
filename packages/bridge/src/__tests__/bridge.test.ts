@@ -154,7 +154,10 @@ describe('Multi-CLI invocation & stream parser', () => {
         JSON.stringify({ event: 'init', conversation_id: 'agy-conv-99' }),
         agyState
       )
-    ).toEqual([{ type: 'session', sessionId: 'agy-conv-99' }]);
+    ).toEqual([
+      { type: 'session', sessionId: 'agy-conv-99' },
+      { type: 'status', label: 'CLI 会话已就绪，开始处理提问...' }
+    ]);
 
     expect(
       parseCliOutputLine(
@@ -164,13 +167,24 @@ describe('Multi-CLI invocation & stream parser', () => {
             conversation_id: 'agy-conv-99',
             step_index: 1,
             state: 'ACTIVE',
-            step_type: 'view_file',
-            target: 'GatewayDrainLifecycle.java'
+            step_type: 'tool',
+            tool_name: 'read_file',
+            tool_info: {
+              name: 'read_file',
+              parameters: { Path: '/repo/GatewayDrainLifecycle.java', StartLine: 1, EndLine: 50 }
+            }
           }
         }),
         agyState
       )
-    ).toEqual([{ type: 'tool', name: 'view_file', summary: 'GatewayDrainLifecycle.java' }]);
+    ).toEqual([
+      {
+        type: 'tool',
+        name: 'read_file',
+        state: 'start',
+        summary: 'repo/GatewayDrainLifecycle.java:1-50'
+      }
+    ]);
 
     expect(
       parseCliOutputLine(

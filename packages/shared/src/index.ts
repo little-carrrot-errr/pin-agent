@@ -113,6 +113,8 @@ export interface PinAgentConfig {
 }
 
 export interface ChatTurnRequest {
+  /** Unique chat dialog ID in the Side Panel so Bridge keeps ONE persistent CLI process alive across turns */
+  dialogId?: string;
   agentId: string;
   prompt: string;
   /** Optional session override: 'off' | 'on' | 'auto' | 'custom' from drawer capsule toggle */
@@ -130,10 +132,27 @@ export interface ChatTurnRequest {
 }
 
 export type ChatStreamEvent =
-  | { type: 'meta'; agentId: string; proxyActive: boolean; proxyDetail: string; commandPreview: string }
+  | {
+      type: 'meta';
+      agentId: string;
+      pid?: number;
+      reusedProcess?: boolean;
+      proxyActive: boolean;
+      proxyDetail: string;
+      commandPreview: string;
+    }
   | { type: 'session'; sessionId: string }
+  | { type: 'status'; label: string }
   | { type: 'thought'; delta: string }
-  | { type: 'tool'; name: string; summary?: string }
+  | {
+      type: 'tool';
+      name: string;
+      state?: 'start' | 'done';
+      summary?: string;
+      output?: string;
+      durationSec?: number;
+    }
+  | { type: 'raw'; stream: 'stdout' | 'stderr'; line: string }
   | { type: 'delta'; text: string }
   | { type: 'done'; fullText: string; sessionId?: string }
   | { type: 'error'; message: string };

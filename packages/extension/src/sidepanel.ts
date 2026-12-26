@@ -10,13 +10,20 @@ import type {
 } from '@pin-agent/shared';
 import type { ActivePageSelectionContext } from './background.js';
 
+interface TraceStep {
+  kind: 'status' | 'tool';
+  label: string;
+  done: boolean;
+  detail?: string;
+}
+
 interface TurnItem {
   role: 'user' | 'assistant';
   questionForTurn?: string;
   attachedExcerpt?: string;
   text: string;
   thoughts: string;
-  tools: string[];
+  steps: TraceStep[];
   streaming?: boolean;
   error?: string;
 }
@@ -63,6 +70,12 @@ let config: PinAgentConfig | null = null;
 let bridgeOnline = false;
 let detectedMap = new Map<string, boolean>();
 
+function newDialogId(): string {
+  return `dlg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+// Persistent Dialog ID: keeps ONE live CLI worker process alive across all turns in this dialog!
+let currentDialogId = newDialogId();
 let selectedAgentId = 'agy';
 let proxyOverride: AgentProxyMode = 'auto';
 let selectedRepoAlias = '';
@@ -98,7 +111,7 @@ async function init(): Promise<void> {
   document.documentElement.dataset.theme = stored.uiTheme === 'dark' ? 'dark' : 'light';
   if (stored.lastRepoAlias) selectedRepoAlias = String(stored.lastRepoAlias);
 
-  await syncActiveTab();
+  await syncActiveTab(true);
   await loadConfigFromBridge();
 
   const ctxRes = await chrome.runtime.sendMessage({ type: 'ext:getLatestContext' });
@@ -109,16 +122,21 @@ async function init(): Promise<void> {
   renderAll();
 }
 
+window.addEventListener('beforeunload', () => {
+  chrome.runtime.sendMessage({ type: 'bridge:closeDialog', dialogId: currentDialogId }).catch(() => {});
+});
+
 function appendLog(cls: string, text: string): void {
   const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
   cliLogs.push({ cls, text: `[${ts}] ${text}` });
-  if (cliLogs.length > 300) cliLogs.shift();
+  if (cliLogs.length > 500) cliLogs.shift();
   if (logView.classList.contains('active')) renderLogs();
 }
 
 function renderLogs(): void {
   if (cliLogs.length === 0) {
-    logView.innerHTML = '<div class="log-line" style="color:#71717a;">暂无 CLI 执行记录。发送提问后将在此实时显示底层 CLI 进程参数、代理探活结果与流式事件。</div>';
+    logView.innerHTML =
+      '<div class="log-line" style="color:#71717a;">暂无 CLI 执行记录。发送提问后将在此完整流式展示底层常驻 CLI 进程的所有事件、工具参数与原始输出。</div>';
     return;
   }
   logView.innerHTML = '';
@@ -146,13 +164,19 @@ tabLogs.addEventListener('click', () => {
   renderLogs();
 });
 
-async function syncActiveTab(): Promise<void> {
+async function syncActiveTab(autoInject = false): Promise<boolean> {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.id) return;
+    if (!tab?.id) return false;
     targetTabId = tab.id;
     targetFileUrl = tab.url || '';
     targetPageTitle = tab.title || '';
+
+    if (autoInject) {
+      await chrome.runtime
+        .sendMessage({ type: 'ext:ensureContentScript', tabId: tab.id })
+        .catch(() => null);
+    }
 
     const info = await chrome.tabs
       .sendMessage(tab.id, { type: 'pin-agent:get-page-info' })
@@ -163,10 +187,12 @@ async function syncActiveTab(): Promise<void> {
       if (info.metaRepo && !selectedRepoAlias) {
         selectedRepoAlias = info.metaRepo;
       }
+      return true;
     }
   } catch {
     // ignore
   }
+  return false;
 }
 
 async function loadConfigFromBridge(): Promise<void> {
@@ -198,6 +224,13 @@ async function loadConfigFromBridge(): Promise<void> {
   syncPillLabels();
 }
 
+function resetPersistentDialog(): void {
+  const oldId = currentDialogId;
+  currentDialogId = newDialogId();
+  sessionId = undefined;
+  chrome.runtime.sendMessage({ type: 'bridge:closeDialog', dialogId: oldId }).catch(() => {});
+}
+
 function syncAgentDefaults(): void {
   if (!config) return;
   const profile = config.agents.find((a) => a.id === selectedAgentId);
@@ -215,7 +248,7 @@ function syncPillLabels(): void {
   trigLock.classList.toggle('safe', readOnlyMode);
 }
 
-// --- Custom Popover Menus (Orca / Linear style) ---
+// --- Custom Popover Menus ---
 function openMenu(anchorBtn: HTMLElement, buildItems: (menu: HTMLDivElement) => void): void {
   if (menuPopover.classList.contains('open') && menuPopover.dataset.owner === anchorBtn.id) {
     closeMenu();
@@ -255,7 +288,7 @@ trigAgent.addEventListener('click', () => {
   openMenu(trigAgent, (menu) => {
     const lbl = document.createElement('div');
     lbl.className = 'menu-label';
-    lbl.textContent = '选择本地 CLI Agent';
+    lbl.textContent = '切换本地 CLI Agent (切换将新建常驻会话)';
     menu.appendChild(lbl);
 
     const list = config?.agents.filter((a) => a.enabled) || [
@@ -278,9 +311,11 @@ trigAgent.addEventListener('click', () => {
         <span class="menu-check">${a.id === selectedAgentId ? '✓' : ''}</span>
       `;
       btn.addEventListener('click', () => {
-        selectedAgentId = a.id;
-        sessionId = undefined;
-        syncAgentDefaults();
+        if (selectedAgentId !== a.id) {
+          selectedAgentId = a.id;
+          resetPersistentDialog();
+          syncAgentDefaults();
+        }
         closeMenu();
       });
       menu.appendChild(btn);
@@ -296,7 +331,7 @@ trigProxy.addEventListener('click', () => {
     menu.appendChild(lbl);
 
     const modes: { id: AgentProxyMode; title: string }[] = [
-      { id: 'auto', title: '智能按需 (端口在线才启用)' },
+      { id: 'auto', title: '智能按需 (探活通过才启用)' },
       { id: 'on', title: '强制开启代理' },
       { id: 'off', title: '纯净直连 (剥离代理变量)' },
       { id: 'custom', title: '使用独立代理 URL' }
@@ -327,7 +362,7 @@ trigRepo.addEventListener('click', () => {
     menu.appendChild(lbl);
 
     const items = [
-      { alias: '', label: '不绑定仓库 (仅当前页面)' },
+      { alias: '', label: '不绑定仓库 (仅当前页面问答)' },
       ...(config?.workspaces || []).map((w) => ({ alias: w.alias, label: w.alias }))
     ];
 
@@ -368,13 +403,31 @@ trigLock.addEventListener('click', () => {
   syncPillLabels();
 });
 
-// --- Orca Picker & Header Buttons ---
+// --- Orca Picker with Self-Healing Content Script Auto-Injection ---
 btnPicker.addEventListener('click', async () => {
-  await syncActiveTab();
+  await syncActiveTab(true);
   if (!targetTabId) return;
+
+  const ensureRes = await chrome.runtime
+    .sendMessage({ type: 'ext:ensureContentScript', tabId: targetTabId })
+    .catch(() => null);
+
   const res = await chrome.tabs
     .sendMessage(targetTabId, { type: 'pin-agent:start-picker' })
     .catch(() => null);
+
+  if (!res?.ok) {
+    if (targetFileUrl.startsWith('file://') && ensureRes?.fileAccessAllowed === false) {
+      alert(
+        '首次标注本地 file:// 页面，请在即将打开的扩展详情页中开启「允许访问文件网址 (Allow access to file URLs)」，然后刷新一次网页即可。'
+      );
+      chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` });
+    } else {
+      alert('请先按 Cmd+R (或 Ctrl+R) 刷新一次左侧网页以激活页面拾取脚本。');
+    }
+    return;
+  }
+
   btnPicker.classList.toggle('active', Boolean(res?.active));
 });
 
@@ -389,17 +442,17 @@ btnSettings.addEventListener('click', () => {
 });
 
 btnNewChat.addEventListener('click', () => {
+  resetPersistentDialog();
   turns = [];
-  sessionId = undefined;
   editingNoteId = undefined;
   followupTitle = '';
-  if (bridgeOnline) connText.textContent = '已就绪';
+  if (bridgeOnline) connText.textContent = '新对话';
   renderChips();
   renderAll();
   promptInput.focus();
 });
 
-// --- Context Sync from Left HTML Page ---
+// --- Context Sync from Left HTML Page & Right-Click Menu ---
 function applyIncomingContext(ctx: ActivePageSelectionContext): void {
   btnPicker.classList.remove('active');
   targetTabId = ctx.tabId || targetTabId;
@@ -409,6 +462,7 @@ function applyIncomingContext(ctx: ActivePageSelectionContext): void {
   targetSurroundingText = ctx.surroundingText || '';
 
   if (ctx.followup) {
+    resetPersistentDialog();
     editingNoteId = ctx.followup.noteId;
     followupTitle = ctx.followup.noteTitle || ctx.followup.noteId;
     activeAnchor = null;
@@ -429,6 +483,7 @@ function applyIncomingContext(ctx: ActivePageSelectionContext): void {
     followupTitle = '';
     activeAnchor = ctx.anchor;
     renderChips();
+    promptInput.focus();
   }
 }
 
@@ -466,10 +521,10 @@ chrome.runtime.onMessage.addListener((msg) => {
 });
 
 chrome.tabs.onActivated.addListener(() => {
-  syncActiveTab();
+  syncActiveTab(false);
 });
 
-// --- Chat Send & Streaming ---
+// --- Chat Send & Persistent Multi-Turn Streaming ---
 promptInput.addEventListener('input', () => {
   promptInput.style.height = 'auto';
   promptInput.style.height = `${Math.min(145, promptInput.scrollHeight)}px`;
@@ -502,7 +557,7 @@ async function sendTurn(): Promise<void> {
     }
   }
 
-  await syncActiveTab();
+  await syncActiveTab(false);
   promptInput.value = '';
   promptInput.style.height = 'auto';
 
@@ -511,7 +566,7 @@ async function sendTurn(): Promise<void> {
     text: prompt,
     attachedExcerpt: activeAnchor?.exact || (editingNoteId ? followupTitle : undefined),
     thoughts: '',
-    tools: []
+    steps: []
   });
 
   const assistant: TurnItem = {
@@ -519,7 +574,7 @@ async function sendTurn(): Promise<void> {
     questionForTurn: prompt,
     text: '',
     thoughts: '',
-    tools: [],
+    steps: [],
     streaming: true
   };
   turns.push(assistant);
@@ -527,6 +582,7 @@ async function sendTurn(): Promise<void> {
   renderAll();
 
   const payload: ChatTurnRequest = {
+    dialogId: currentDialogId,
     agentId: selectedAgentId,
     prompt,
     proxyOverride,
@@ -542,7 +598,10 @@ async function sendTurn(): Promise<void> {
     }
   };
 
-  appendLog('meta', `>>> 启动 ${selectedAgentId} (proxyOverride=${proxyOverride}, repo=${selectedRepoAlias || 'none'})`);
+  appendLog(
+    'meta',
+    `>>> 发送提问 [${selectedAgentId}] dialog=${currentDialogId} repo=${selectedRepoAlias || 'none'}`
+  );
 
   const port = chrome.runtime.connect({ name: 'pin-agent-chat' });
   activePort = port;
@@ -550,36 +609,93 @@ async function sendTurn(): Promise<void> {
   port.onMessage.addListener((msg) => {
     if (msg?.type === 'event') {
       const ev = msg.event as ChatStreamEvent;
-      if (ev.type === 'meta') {
-        connDot.className = 'conn-dot ok';
-        connText.textContent = ev.proxyActive ? '代理运行' : '直连运行';
-        connText.title = ev.proxyDetail;
-        appendLog('meta', `CMD: ${ev.commandPreview} | ${ev.proxyDetail}`);
-      } else if (ev.type === 'session') {
-        sessionId = ev.sessionId;
-        appendLog('meta', `Session ID: ${ev.sessionId}`);
-      } else if (ev.type === 'thought') {
-        assistant.thoughts += ev.delta;
-        renderAll();
-      } else if (ev.type === 'tool') {
-        const label = ev.summary ? `${ev.name} (${ev.summary})` : ev.name;
-        assistant.tools.push(label);
-        appendLog('tool', `TOOL: ${label}`);
-        renderAll();
-      } else if (ev.type === 'delta') {
-        assistant.text += ev.text;
-        renderAll();
-      } else if (ev.type === 'error') {
-        assistant.error = ev.message;
-        appendLog('err', `ERROR: ${ev.message}`);
-        renderAll();
-      } else if (ev.type === 'done') {
-        if (ev.sessionId) sessionId = ev.sessionId;
-        if (ev.fullText && !assistant.text) assistant.text = ev.fullText;
-        appendLog('meta', `<<< 回合完成 (${assistant.text.length} chars)`);
+      switch (ev.type) {
+        case 'meta': {
+          connDot.className = 'conn-dot ok';
+          connText.textContent = ev.reusedProcess
+            ? `常驻 PID ${ev.pid}`
+            : ev.proxyActive
+              ? '代理运行'
+              : '直连运行';
+          connText.title = `${ev.commandPreview} | ${ev.proxyDetail}`;
+          appendLog('meta', `${ev.commandPreview} | ${ev.proxyDetail}`);
+          break;
+        }
+        case 'session': {
+          sessionId = ev.sessionId;
+          appendLog('meta', `会话 ID: ${ev.sessionId}`);
+          break;
+        }
+        case 'status': {
+          assistant.steps.push({ kind: 'status', label: ev.label, done: true });
+          appendLog('meta', `STATUS: ${ev.label}`);
+          renderAll();
+          break;
+        }
+        case 'thought': {
+          assistant.thoughts += ev.delta;
+          appendLog('meta', `THINK: ${ev.delta}`);
+          renderAll();
+          break;
+        }
+        case 'tool': {
+          const baseLabel = ev.summary ? `${ev.name} · ${ev.summary}` : ev.name;
+          if (ev.state === 'done') {
+            const extra = [
+              ev.output ? ev.output : '',
+              typeof ev.durationSec === 'number' ? `${ev.durationSec.toFixed(2)}s` : ''
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            // Update matching in-flight step if present
+            const existing = [...assistant.steps]
+              .reverse()
+              .find((s) => s.kind === 'tool' && !s.done && s.label.startsWith(ev.name));
+            if (existing) {
+              existing.done = true;
+              existing.detail = extra || undefined;
+            } else {
+              assistant.steps.push({
+                kind: 'tool',
+                label: baseLabel,
+                done: true,
+                detail: extra || undefined
+              });
+            }
+            appendLog('tool', `TOOL DONE: ${baseLabel}${extra ? ` -> ${extra}` : ''}`);
+          } else {
+            assistant.steps.push({ kind: 'tool', label: baseLabel, done: false });
+            appendLog('tool', `TOOL CALL: ${baseLabel}`);
+          }
+          renderAll();
+          break;
+        }
+        case 'raw': {
+          appendLog(ev.stream === 'stderr' ? 'err' : '', `[${ev.stream}] ${ev.line}`);
+          break;
+        }
+        case 'delta': {
+          assistant.text += ev.text;
+          renderAll();
+          break;
+        }
+        case 'error': {
+          assistant.error = ev.message;
+          appendLog('err', `ERROR: ${ev.message}`);
+          renderAll();
+          break;
+        }
+        case 'done': {
+          if (ev.sessionId) sessionId = ev.sessionId;
+          if (ev.fullText && !assistant.text) assistant.text = ev.fullText;
+          for (const s of assistant.steps) s.done = true;
+          appendLog('meta', `<<< 本轮完成 (${assistant.text.length} chars)`);
+          break;
+        }
       }
     } else if (msg?.type === 'stream-closed') {
       assistant.streaming = false;
+      for (const s of assistant.steps) s.done = true;
       setStreamingState(false);
       renderAll();
       port.disconnect();
@@ -622,8 +738,8 @@ function renderAll(): void {
           <line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/>
         </svg>
       </div>
-      <h3>并排阅读与源码考证</h3>
-      <p>原生右侧分栏绝不遮挡正文。在左侧划词或点选段落，向本地 CLI 提问并将结论钉回 HTML。</p>
+      <h3>常驻上下文 · 并排源码考证</h3>
+      <p>左侧划词（或选中后右键）、点选段落即可提问；同一对话内常驻复用同一个 CLI 进程，连续追问零冷启。</p>
       <div class="quick-pills">
         <button id="qpPick" class="quick-pill" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2"/></svg>
@@ -660,17 +776,36 @@ function renderAll(): void {
     const wrap = document.createElement('div');
     wrap.className = 'turn-assistant';
 
-    // Orca-style collapsible tool & reasoning trace
-    if (t.tools.length > 0 || t.thoughts || (t.streaming && !t.text)) {
+    // Auto-expanded live execution & thinking trace while streaming!
+    if (t.steps.length > 0 || t.thoughts || (t.streaming && !t.text)) {
       const details = document.createElement('details');
       details.className = 'trace-box';
+      // Keep expanded automatically while streaming or before final answer text arrives!
+      if (t.streaming || !t.text) {
+        details.open = true;
+      }
+
       const lastStep =
-        t.tools[t.tools.length - 1] || (t.thoughts ? '推理思考中...' : '正在调用本地 CLI...');
+        t.steps[t.steps.length - 1]?.label ||
+        (t.thoughts ? '模型思考中...' : '正在连接常驻 CLI 进程...');
+      const toolStepsCount = t.steps.filter((s) => s.kind === 'tool').length;
       const summaryText = t.streaming
         ? lastStep
-        : t.tools.length > 0
-          ? `已执行 ${t.tools.length} 步源码检索`
-          : '查看思考过程';
+        : toolStepsCount > 0
+          ? `已执行 ${toolStepsCount} 次工具调用 (${lastStep})`
+          : lastStep;
+
+      const rowsHtml = t.steps
+        .map((s) => {
+          const icon = s.done ? '✓' : '⟳';
+          const suffix = s.detail ? ` <span style="opacity:0.72;">→ ${escapeHtml(s.detail)}</span>` : '';
+          return `<div>${icon} ${escapeHtml(s.label)}${suffix}</div>`;
+        })
+        .join('');
+
+      const thoughtHtml = t.thoughts
+        ? `<div style="white-space:pre-wrap;border-top:1px dashed var(--border);margin-top:4px;padding-top:4px;opacity:0.9;">💭 ${escapeHtml(t.thoughts)}</div>`
+        : '';
 
       details.innerHTML = `
         <summary>
@@ -678,8 +813,8 @@ function renderAll(): void {
           <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(summaryText)}</span>
         </summary>
         <div class="trace-items">
-          ${t.tools.map((step) => `<div>→ ${escapeHtml(step)}</div>`).join('')}
-          ${t.thoughts ? `<div style="opacity:0.85;margin-top:3px;">${escapeHtml(t.thoughts.slice(-400))}</div>` : ''}
+          ${rowsHtml || '<div>正在等待 CLI 流式输出...</div>'}
+          ${thoughtHtml}
         </div>
       `;
       wrap.appendChild(details);
@@ -750,7 +885,7 @@ async function openPinSheet(
   aiDistill: boolean
 ): Promise<void> {
   if (!editingNoteId && !activeAnchor) {
-    alert('请先在左侧页面划词选中句子，或点击右上角靶心图标点选要挂载便签的段落。');
+    alert('请先在左侧页面划词选中句子（或右键发送至侧栏），再钉入便签。');
     return;
   }
 
@@ -818,7 +953,7 @@ btnCloseSheet.addEventListener('click', hideSheet);
 btnCancelSheet.addEventListener('click', hideSheet);
 
 btnConfirmPin.addEventListener('click', async () => {
-  await syncActiveTab();
+  await syncActiveTab(true);
   if (!targetFileUrl.startsWith('file://')) {
     alert('当前左侧页面不是本地 file:// HTML 文件，无法直接写回磁盘。');
     return;

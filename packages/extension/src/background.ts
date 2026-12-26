@@ -28,10 +28,100 @@ export interface ActivePageSelectionContext {
 
 let latestContext: ActivePageSelectionContext | null = null;
 
-// Clicking the PinAgent toolbar icon natively toggles Chrome's right Side Panel (zero page overlap!)
+// Clicking the PinAgent toolbar icon natively toggles Chrome's right Side Panel
 chrome.sidePanel
   ?.setPanelBehavior({ openPanelOnActionClick: true })
   .catch(() => {});
+
+// Register Right-Click Context Menus so selecting text -> Right-Click works anywhere (just like Doubao/Arc)
+function registerContextMenus(): void {
+  if (!chrome.contextMenus) return;
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: 'pin-agent-ask-selection',
+      title: '发送选中内容至 PinAgent 侧栏考证',
+      contexts: ['selection']
+    });
+    chrome.contextMenus.create({
+      id: 'pin-agent-open-panel',
+      title: '打开 PinAgent 右侧考证栏',
+      contexts: ['page']
+    });
+  });
+}
+
+chrome.runtime.onInstalled.addListener(() => registerContextMenus());
+chrome.runtime.onStartup?.addListener(() => registerContextMenus());
+registerContextMenus();
+
+async function ensureContentScriptOnTab(tabId: number): Promise<boolean> {
+  try {
+    const ping = await chrome.tabs.sendMessage(tabId, { type: 'pin-agent:ping' });
+    if (ping?.ok) return true;
+  } catch {
+    // Not injected yet (e.g. tab was opened before extension reload) -> inject dynamically!
+  }
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ['content.js']
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+chrome.contextMenus?.onClicked.addListener((info, tab) => {
+  const tabId = tab?.id;
+  if (!tabId) return;
+
+  // MUST open sidePanel synchronously inside the user gesture handler!
+  const openPromise = chrome.sidePanel?.open
+    ? chrome.sidePanel.open({ tabId })
+    : Promise.resolve();
+
+  const selectedText = (info.selectionText || '').replace(/\s+/g, ' ').trim();
+  if (selectedText) {
+    latestContext = {
+      tabId,
+      fileUrl: info.pageUrl || tab?.url || '',
+      pageTitle: tab?.title || '',
+      anchor: {
+        exact: selectedText,
+        prefix: '',
+        suffix: ''
+      },
+      updatedAt: Date.now()
+    };
+    chrome.storage.session?.set({ latestContext }).catch(() => {});
+  }
+
+  openPromise
+    .then(async () => {
+      // Also ask content script (auto-injecting if needed) to capture exact DOM Range & prefix/suffix anchor!
+      const injected = await ensureContentScriptOnTab(tabId);
+      if (injected && selectedText) {
+        const rich = await chrome.tabs
+          .sendMessage(tabId, { type: 'pin-agent:capture-selection' })
+          .catch(() => null);
+        if (rich?.ok && rich.context) {
+          latestContext = {
+            ...rich.context,
+            tabId,
+            updatedAt: Date.now()
+          };
+          chrome.storage.session?.set({ latestContext }).catch(() => {});
+        }
+      }
+      if (latestContext) {
+        chrome.runtime
+          .sendMessage({ type: 'sidepanel:contextUpdated', context: latestContext })
+          .catch(() => {});
+      }
+    })
+    .catch(() => {});
+});
 
 async function getBridgeConnection(): Promise<{ baseUrl: string; token: string }> {
   const stored = await chrome.storage.local.get(['bridgeUrl', 'bridgeToken']);
@@ -70,7 +160,6 @@ async function bridgeFetch(path: string, init: RequestInit = {}): Promise<any> {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  // Handle synchronous user-gesture `chrome.sidePanel.open` immediately before any `await`!
   if (msg?.type === 'ext:openSidePanelWithContext') {
     const tabId = sender.tab?.id;
     if (tabId) {
@@ -81,14 +170,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       };
       chrome.storage.session?.set({ latestContext }).catch(() => {});
 
-      // Must call sidePanel.open synchronously inside the user-gesture message handler!
       const openPromise = chrome.sidePanel?.open
         ? chrome.sidePanel.open({ tabId })
         : Promise.resolve();
 
       openPromise
         .then(() => {
-          // Notify already-open sidepanel (if any) to update immediately
           chrome.runtime
             .sendMessage({ type: 'sidepanel:contextUpdated', context: latestContext })
             .catch(() => {});
@@ -127,6 +214,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg?.type === 'ext:ensureContentScript') {
+    (async () => {
+      const tabId = Number(msg.tabId);
+      if (!tabId) return { ok: false, error: 'Missing tabId' };
+      const injected = await ensureContentScriptOnTab(tabId);
+      const fileAccess = await chrome.extension?.isAllowedFileSchemeAccess?.().catch(() => true);
+      return { ok: injected, fileAccessAllowed: fileAccess !== false };
+    })().then(sendResponse);
+    return true;
+  }
+
   (async () => {
     switch (msg?.type) {
       case 'ext:openOptions': {
@@ -155,6 +253,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return await bridgeFetch('/api/discover', {
           method: 'POST',
           body: JSON.stringify(msg.payload || {})
+        });
+      }
+      case 'bridge:closeDialog': {
+        return await bridgeFetch('/api/chat/close', {
+          method: 'POST',
+          body: JSON.stringify({ dialogId: msg.dialogId })
         });
       }
       case 'bridge:distill': {

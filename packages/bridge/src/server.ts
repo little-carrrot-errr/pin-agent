@@ -19,7 +19,13 @@ import {
   loadOrCreateToken,
   saveConfig
 } from './config-store.js';
-import { distillConversationToNote, runAgentChatStream } from './cli-runner.js';
+import {
+  closeAllPersistentSessions,
+  closePersistentDialogSession,
+  distillConversationToNote,
+  getActivePersistentSessionsInfo,
+  runAgentChatStream
+} from './cli-runner.js';
 import { applyDiscoveryToConfig, discoverLocalEnvironment } from './discover.js';
 import { saveStickyNoteToHtmlFile } from './html-patcher.js';
 import {
@@ -280,6 +286,14 @@ export async function startBridgeServer(opts?: {
         return;
       }
 
+      // POST /api/chat/close (gracefully terminates a persistent CLI worker when user clicks New Chat or switches CLI)
+      if (req.method === 'POST' && url.pathname === '/api/chat/close') {
+        const body = await readJsonBody<{ dialogId?: string }>(req);
+        const closed = body.dialogId ? closePersistentDialogSession(body.dialogId) : false;
+        sendJson(res, 200, { ok: true, closed, activeSessions: getActivePersistentSessionsInfo() });
+        return;
+      }
+
       // POST /api/chat/stream (SSE)
       if (req.method === 'POST' && url.pathname === '/api/chat/stream') {
         const body = await readJsonBody<ChatTurnRequest>(req);
@@ -413,6 +427,7 @@ export async function startBridgeServer(opts?: {
     token,
     close: () =>
       new Promise<void>((resolve, reject) => {
+        closeAllPersistentSessions();
         server.close((err) => (err ? reject(err) : resolve()));
       })
   };
