@@ -18,11 +18,14 @@ export interface BuiltCliInvocation {
   cwd?: string;
 }
 
-export function composeContextualPrompt(req: ChatTurnRequest): string {
-  // On resumed multi-turn sessions, don't re-dump the entire page header unless user selected new text
+export function composeContextualPrompt(req: ChatTurnRequest, readOnly = true): string {
   const ctx = req.htmlContext;
+  const roGuard = readOnly
+    ? '\n（注意：当前处于只读阅读考证模式，请仅读取/检索源码与回答问题，严禁修改、创建或删除任何本地文件。）\n'
+    : '';
+
   if (!ctx || (!ctx.selectedText && !ctx.surroundingText)) {
-    return req.prompt;
+    return roGuard ? `${roGuard}\n${req.prompt}` : req.prompt;
   }
   const parts: string[] = [];
   parts.push('【阅读上下文（来自本地 HTML 知识页）】');
@@ -33,7 +36,7 @@ export function composeContextualPrompt(req: ChatTurnRequest): string {
     parts.push(`- 所在段落上下文：\n"""\n${ctx.surroundingText}\n"""`);
   }
   parts.push(
-    '\n请结合当前关联的本地代码仓库（如有）核实真实源码实现细节（尽量给出具体文件名与行号依据），准确回答下面这个问题：\n'
+    `\n请结合当前关联的本地代码仓库（如有）核实真实源码实现细节（尽量给出具体文件名与行号依据），准确回答下面这个问题：${roGuard}`
   );
   parts.push(req.prompt);
   return parts.join('\n');
@@ -70,15 +73,22 @@ export function buildCliInvocation(
   }
 
   // 1. Antigravity CLI (`agy`)
+  // IMPORTANT: In `agy`, `-p/--print` takes the prompt string directly (`-p=<prompt>`),
+  // so all flags (`--output-format=stream-json`, `--mode=auto`, `--add-dir`, `--resume`) MUST precede `-p=<prompt>`,
+  // and we use `--mode=auto` + `--disable-slash-commands` so `--mode=plan` doesn't trigger `/plan` blueprint expansion.
   if (cmdBase === 'agy' || id === 'agy') {
-    const args: string[] = ['-p', '--output-format', 'stream-json'];
-    args.push('--mode', readOnly ? 'plan' : 'auto');
-    if (agent.model) args.push('--model', agent.model);
+    const args: string[] = [
+      '--output-format=stream-json',
+      '--mode=auto',
+      '--disable-slash-commands'
+    ];
+    if (agent.model) args.push(`--model=${agent.model}`);
     for (const dir of workspacePaths) {
       args.push('--add-dir', dir);
     }
-    if (sessionId) args.push('--resume', sessionId);
-    return { command: agent.command, args, stdinText: fullPrompt, cwd: primaryCwd };
+    if (sessionId) args.push(`--resume=${sessionId}`);
+    args.push(`-p=${fullPrompt}`);
+    return { command: agent.command, args, cwd: primaryCwd };
   }
 
   // 2. Claude Code (`claude` / `cc`)
@@ -118,8 +128,8 @@ export function buildCliInvocation(
       args.push('--include-directories', dir);
     }
     if (sessionId) args.push('-r', sessionId);
-    args.push('-p', '');
-    return { command: agent.command, args, stdinText: fullPrompt, cwd: primaryCwd };
+    args.push('-p', fullPrompt);
+    return { command: agent.command, args, cwd: primaryCwd };
   }
 
   // 5. OpenAI Codex (`codex`)
@@ -170,17 +180,71 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
 
   const events: ChatStreamEvent[] = [];
 
-  // Capture session/conversation ID across CLIs
+  // Capture session/conversation ID across CLIs (including nested agy step_update / result objects)
   const sid =
     obj.session_id ||
     obj.sessionId ||
     obj.conversation_id ||
     obj.conversationId ||
     obj.thread_id ||
-    obj.session?.id;
+    obj.session?.id ||
+    obj.step_update?.conversation_id ||
+    obj.result?.conversation_id;
   if (typeof sid === 'string' && sid && sid !== state.sessionId) {
     state.sessionId = sid;
     events.push({ type: 'session', sessionId: sid });
+  }
+
+  // 0. Antigravity CLI (`agy --output-format=stream-json`) native events (`event: "init" | "step_update" | "result"`)
+  if (typeof obj.event === 'string') {
+    if (obj.event === 'step_update' && obj.step_update) {
+      const su = obj.step_update;
+      const thinkDelta = su.thinking_delta ?? su.thinkingDelta ?? su.thinking;
+      if (typeof thinkDelta === 'string' && thinkDelta) {
+        events.push({ type: 'thought', delta: thinkDelta });
+      }
+      const textDelta = su.text_delta ?? su.textDelta;
+      if (typeof textDelta === 'string' && textDelta) {
+        state.emittedIncrementalDelta = true;
+        state.fullText += textDelta;
+        events.push({ type: 'delta', text: textDelta });
+      }
+      const stepType = String(su.step_type || su.stepType || '');
+      if (
+        stepType &&
+        stepType !== 'user_input' &&
+        stepType !== 'agent_response' &&
+        su.state === 'ACTIVE'
+      ) {
+        const target =
+          typeof su.target === 'string'
+            ? su.target
+            : su.view_file?.path || su.search_directory?.query || su.find_file?.pattern;
+        events.push({
+          type: 'tool',
+          name: stepType,
+          summary: typeof target === 'string' ? target : undefined
+        });
+      }
+      const errMsg = su.error_message ?? su.errorMessage;
+      if (typeof errMsg === 'string' && errMsg) {
+        events.push({ type: 'error', message: errMsg });
+      }
+      return events;
+    }
+
+    if (obj.event === 'result' && obj.result && typeof obj.result === 'object') {
+      const r = obj.result;
+      if ((r.status === 'ERROR' || r.finished_reason === 'error') && r.error) {
+        events.push({ type: 'error', message: String(r.error) });
+        return events;
+      }
+      if (typeof r.response === 'string' && r.response && !state.fullText) {
+        state.fullText = r.response;
+        events.push({ type: 'delta', text: r.response });
+      }
+      return events;
+    }
   }
 
   // 1. Anthropic / Claude Code / agy `stream_event` incremental deltas
@@ -301,7 +365,9 @@ export async function runAgentChatStream(
 
   const workspacePaths = resolveWorkspacePaths(config, req.repoAliases);
   const readOnly = req.readOnly ?? agent.readOnlyDefault ?? true;
-  const fullPrompt = req.sessionId ? req.prompt : composeContextualPrompt(req);
+  const fullPrompt = req.sessionId
+    ? composeContextualPrompt({ ...req, htmlContext: req.htmlContext?.selectedText ? req.htmlContext : undefined }, readOnly)
+    : composeContextualPrompt(req, readOnly);
   const invocation = buildCliInvocation(agent, fullPrompt, workspacePaths, readOnly, req.sessionId);
   const proxyExec = await resolveProxyForAgent(config, agent, req.proxyOverride);
 
@@ -309,12 +375,17 @@ export async function runAgentChatStream(
     ? buildShellWrappedSpawn(invocation.command, invocation.args, proxyExec.shellInitCommand)
     : { file: invocation.command, args: invocation.args };
 
+  const previewArgs = invocation.args
+    .slice(0, 6)
+    .map((a) => (a.length > 48 ? `${a.slice(0, 45)}...` : a))
+    .join(' ');
+
   onEvent({
     type: 'meta',
     agentId: agent.id,
     proxyActive: proxyExec.proxyActive,
     proxyDetail: proxyExec.proxyDetail,
-    commandPreview: `${invocation.command} ${invocation.args.slice(0, 5).join(' ')}`
+    commandPreview: `${invocation.command} ${previewArgs}`
   });
 
   return new Promise((resolve, reject) => {

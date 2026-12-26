@@ -82,17 +82,15 @@ describe('Multi-CLI invocation & stream parser', () => {
       'conv-123'
     );
     expect(agy.args).toEqual([
-      '-p',
-      '--output-format',
-      'stream-json',
-      '--mode',
-      'plan',
+      '--output-format=stream-json',
+      '--mode=auto',
+      '--disable-slash-commands',
       '--add-dir',
       '/repo/backend',
-      '--resume',
-      'conv-123'
+      '--resume=conv-123',
+      '-p=explain SmartLifecycle'
     ]);
-    expect(agy.stdinText).toBe('explain SmartLifecycle');
+    expect(agy.stdinText).toBeUndefined();
 
     const cc = buildCliInvocation(
       cfg.agents.find((a) => a.id === 'claude')!,
@@ -148,6 +146,58 @@ describe('Multi-CLI invocation & stream parser', () => {
     );
     expect(e3).toEqual([]);
     expect(state.fullText).toBe('Hello World');
+
+    // Also test native Antigravity (`agy`) event: "init" | "step_update" | "result" stream-json format
+    const agyState: StreamParserState = { emittedIncrementalDelta: false, fullText: '' };
+    expect(
+      parseCliOutputLine(
+        JSON.stringify({ event: 'init', conversation_id: 'agy-conv-99' }),
+        agyState
+      )
+    ).toEqual([{ type: 'session', sessionId: 'agy-conv-99' }]);
+
+    expect(
+      parseCliOutputLine(
+        JSON.stringify({
+          event: 'step_update',
+          step_update: {
+            conversation_id: 'agy-conv-99',
+            step_index: 1,
+            state: 'ACTIVE',
+            step_type: 'view_file',
+            target: 'GatewayDrainLifecycle.java'
+          }
+        }),
+        agyState
+      )
+    ).toEqual([{ type: 'tool', name: 'view_file', summary: 'GatewayDrainLifecycle.java' }]);
+
+    expect(
+      parseCliOutputLine(
+        JSON.stringify({
+          event: 'step_update',
+          step_update: {
+            conversation_id: 'agy-conv-99',
+            step_index: 2,
+            state: 'ACTIVE',
+            step_type: 'agent_response',
+            text_delta: '你好！'
+          }
+        }),
+        agyState
+      )
+    ).toEqual([{ type: 'delta', text: '你好！' }]);
+
+    expect(
+      parseCliOutputLine(
+        JSON.stringify({
+          event: 'result',
+          result: { conversation_id: 'agy-conv-99', status: 'SUCCESS', response: '你好！' }
+        }),
+        agyState
+      )
+    ).toEqual([]);
+    expect(agyState.fullText).toBe('你好！');
   });
 });
 

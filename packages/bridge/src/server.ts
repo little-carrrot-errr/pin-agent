@@ -230,7 +230,9 @@ export async function startBridgeServer(opts?: {
           if (!res.writableEnded) ac.abort();
         });
 
-        const writeEvent = (ev: unknown) => {
+        let emittedError = false;
+        const writeEvent = (ev: any) => {
+          if (ev?.type === 'error') emittedError = true;
           if (!res.writableEnded) {
             res.write(`data: ${JSON.stringify(ev)}\n\n`);
           }
@@ -239,7 +241,9 @@ export async function startBridgeServer(opts?: {
         try {
           await runAgentChatStream(config, body, writeEvent, ac.signal);
         } catch (err: any) {
-          writeEvent({ type: 'error', message: err?.message || String(err) });
+          if (!emittedError) {
+            writeEvent({ type: 'error', message: err?.message || String(err) });
+          }
         } finally {
           if (!res.writableEnded) res.end();
         }
