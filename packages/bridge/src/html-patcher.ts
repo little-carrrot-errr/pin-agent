@@ -1,0 +1,524 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {
+  PIN_AGENT_SCRIPT_ID,
+  PIN_AGENT_STYLE_ID,
+  getSelfContainedScriptTag,
+  getSelfContainedStyleTag,
+  renderInlineAnchorHtml,
+  renderStickyNoteCardHtml
+} from '@pin-agent/html-runtime';
+import type { NoteTheme, StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
+
+const ENTITY_MAP: Record<string, string> = {
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#39;': "'",
+  '&apos;': "'",
+  '&nbsp;': ' ',
+  '&times;': '×',
+  '&rarr;': '→',
+  '&larr;': '←',
+  '&mdash;': '—',
+  '&ndash;': '–'
+};
+
+interface VisibleProjection {
+  text: string;
+  /** For each char index in `text`, start offset in rawHtml */
+  starts: number[];
+  /** For each char index in `text`, end offset (exclusive) in rawHtml */
+  ends: number[];
+}
+
+/**
+ * Projects raw HTML onto visible text while tracking exact byte/char offsets in rawHtml.
+ * Skips <script>, <style>, <!-- comments -->, and existing `.pa-sticky-note` / `.sticky-note` blocks
+ * so text anchor matching never accidentally matches inside an existing sticky note!
+ */
+export function buildVisibleTextProjection(rawHtml: string): VisibleProjection {
+  const chars: string[] = [];
+  const starts: number[] = [];
+  const ends: number[] = [];
+
+  let i = 0;
+  const len = rawHtml.length;
+
+  while (i < len) {
+    if (rawHtml.startsWith('<!--', i)) {
+      const endComment = rawHtml.indexOf('-->', i + 4);
+      i = endComment >= 0 ? endComment + 3 : len;
+      continue;
+    }
+
+    if (rawHtml[i] === '<') {
+      const tagEnd = rawHtml.indexOf('>', i);
+      if (tagEnd < 0) break;
+      const tagBody = rawHtml.slice(i + 1, tagEnd).trim();
+      const tagNameMatch = tagBody.match(/^\/?([a-zA-Z0-9:-]+)/);
+      const tagName = tagNameMatch ? tagNameMatch[1].toLowerCase() : '';
+      const isClosing = tagBody.startsWith('/');
+
+      if (!isClosing && (tagName === 'script' || tagName === 'style' || tagName === 'head')) {
+        const closeRe = new RegExp(`</${tagName}\\s*>`, 'ig');
+        closeRe.lastIndex = tagEnd + 1;
+        const m = closeRe.exec(rawHtml);
+        i = m ? m.index + m[0].length : len;
+        continue;
+      }
+
+      // Skip existing sticky-note card bodies & note-ref buttons so anchors match main article text
+      if (
+        !isClosing &&
+        (tagName === 'div' || tagName === 'button') &&
+        /\b(sticky-note|pa-sticky-note|note-ref|pa-note-ref)\b/.test(tagBody)
+      ) {
+        const blockRange = findBalancedElementEnd(rawHtml, i, tagName);
+        if (blockRange > tagEnd) {
+          i = blockRange;
+          continue;
+        }
+      }
+
+      i = tagEnd + 1;
+      continue;
+    }
+
+    if (rawHtml[i] === '&') {
+      const semi = rawHtml.indexOf(';', i);
+      if (semi > i && semi - i <= 10) {
+        const entity = rawHtml.slice(i, semi + 1);
+        const decoded = decodeEntity(entity);
+        if (decoded !== null) {
+          for (const ch of decoded) {
+            chars.push(ch);
+            starts.push(i);
+            ends.push(semi + 1);
+          }
+          i = semi + 1;
+          continue;
+        }
+      }
+    }
+
+    chars.push(rawHtml[i]);
+    starts.push(i);
+    ends.push(i + 1);
+    i++;
+  }
+
+  // Collapse runs of whitespace into single space just like browser Selection.toString() normalization
+  const normChars: string[] = [];
+  const normStarts: number[] = [];
+  const normEnds: number[] = [];
+  for (let k = 0; k < chars.length; k++) {
+    const isWs = /\s/.test(chars[k]);
+    if (isWs) {
+      if (normChars.length > 0 && normChars[normChars.length - 1] === ' ') {
+        normEnds[normEnds.length - 1] = ends[k];
+        continue;
+      }
+      normChars.push(' ');
+      normStarts.push(starts[k]);
+      normEnds.push(ends[k]);
+    } else {
+      normChars.push(chars[k]);
+      normStarts.push(starts[k]);
+      normEnds.push(ends[k]);
+    }
+  }
+
+  return {
+    text: normChars.join(''),
+    starts: normStarts,
+    ends: normEnds
+  };
+}
+
+function decodeEntity(entity: string): string | null {
+  const lower = entity.toLowerCase();
+  if (ENTITY_MAP[lower]) return ENTITY_MAP[lower];
+  const dec = entity.match(/^&#(\d+);$/);
+  if (dec) return String.fromCodePoint(Number(dec[1]));
+  const hex = entity.match(/^&#x([0-9a-fA-F]+);$/);
+  if (hex) return String.fromCodePoint(parseInt(hex[1], 16));
+  return null;
+}
+
+function normalizeWhitespace(s: string): string {
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+export function locateTextQuoteInHtml(
+  rawHtml: string,
+  anchor: TextQuoteAnchor
+): { rawStart: number; rawEnd: number } | null {
+  const needle = normalizeWhitespace(anchor.exact);
+  if (!needle) return null;
+
+  const proj = buildVisibleTextProjection(rawHtml);
+  const candidates: number[] = [];
+  let pos = 0;
+  while (pos <= proj.text.length - needle.length) {
+    const idx = proj.text.indexOf(needle, pos);
+    if (idx < 0) break;
+    candidates.push(idx);
+    pos = idx + 1;
+  }
+
+  if (candidates.length === 0) return null;
+
+  const wantPrefix = normalizeWhitespace(anchor.prefix || '');
+  const wantSuffix = normalizeWhitespace(anchor.suffix || '');
+
+  let bestIdx = candidates[0];
+  let bestScore = -1;
+
+  for (const idx of candidates) {
+    let score = 0;
+    if (wantPrefix) {
+      const actualPrefix = proj.text.slice(Math.max(0, idx - wantPrefix.length - 8), idx);
+      score += suffixOverlapScore(actualPrefix.trimEnd(), wantPrefix);
+    }
+    if (wantSuffix) {
+      const endIdx = idx + needle.length;
+      const actualSuffix = proj.text.slice(endIdx, endIdx + wantSuffix.length + 8);
+      score += prefixOverlapScore(actualSuffix.trimStart(), wantSuffix);
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = idx;
+    }
+  }
+
+  const rawStart = proj.starts[bestIdx];
+  const rawEnd = proj.ends[bestIdx + needle.length - 1];
+  return { rawStart, rawEnd };
+}
+
+function suffixOverlapScore(actual: string, expected: string): number {
+  let score = 0;
+  const minLen = Math.min(actual.length, expected.length);
+  for (let i = 1; i <= minLen; i++) {
+    if (actual[actual.length - i] === expected[expected.length - i]) score++;
+    else break;
+  }
+  return score;
+}
+
+function prefixOverlapScore(actual: string, expected: string): number {
+  let score = 0;
+  const minLen = Math.min(actual.length, expected.length);
+  for (let i = 0; i < minLen; i++) {
+    if (actual[i] === expected[i]) score++;
+    else break;
+  }
+  return score;
+}
+
+/**
+ * Checks whether an HTML substring has balanced inline open/close tags so wrapping it in <mark>
+ * won't produce overlapping tags.
+ */
+function hasBalancedTags(fragment: string): boolean {
+  const voidTags = new Set(['br', 'img', 'hr', 'input', 'meta', 'link', 'wbr']);
+  const stack: string[] = [];
+  const tagRe = /<\/?([a-zA-Z0-9:-]+)(?:\s[^>]*)?\/?>/g;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(fragment)) !== null) {
+    const full = m[0];
+    const name = m[1].toLowerCase();
+    if (voidTags.has(name) || full.endsWith('/>')) continue;
+    if (full.startsWith('</')) {
+      if (stack.length === 0 || stack[stack.length - 1] !== name) return false;
+      stack.pop();
+    } else {
+      stack.push(name);
+    }
+  }
+  return stack.length === 0;
+}
+
+/**
+ * If `rawStart` sits immediately after an opening inline tag (like `<code>` in `<code>pom.xml</code> ...`)
+ * whose closing tag is inside `[rawStart, rawEnd]`, rewinds `rawStart` to include that opening tag
+ * so `<mark>` wraps balanced `<mark><code>pom.xml</code> ...</mark>`.
+ */
+function normalizeBalancedInlineBounds(
+  rawHtml: string,
+  initialStart: number,
+  initialEnd: number
+): { safeStart: number; safeEnd: number } {
+  const inlineTags = new Set(['code', 'strong', 'em', 'b', 'i', 'a', 'span', 'kbd', 'mark']);
+  let safeStart = initialStart;
+  let safeEnd = initialEnd;
+
+  // 1. Rewind leading opening inline tags if selection starts at the first char inside `<tag>...`
+  for (let pass = 0; pass < 3; pass++) {
+    if (hasBalancedTags(rawHtml.slice(safeStart, safeEnd))) break;
+    const before = rawHtml.slice(Math.max(0, safeStart - 120), safeStart);
+    const m = before.match(/<([a-zA-Z0-9:-]+)(?:\s[^>]*)?>$/);
+    if (!m) break;
+    const tag = m[1].toLowerCase();
+    if (!inlineTags.has(tag)) break;
+    safeStart -= m[0].length;
+  }
+
+  // 2. Advance trailing closing inline tags if selection ends right before `</tag>`
+  if (!hasBalancedTags(rawHtml.slice(safeStart, safeEnd))) {
+    const closeRe = /<\/([a-zA-Z0-9:-]+)\s*>/g;
+    closeRe.lastIndex = safeEnd;
+    let m: RegExpExecArray | null;
+    while ((m = closeRe.exec(rawHtml)) !== null) {
+      const tag = m[1].toLowerCase();
+      if (!inlineTags.has(tag) || m.index - safeEnd > 120) break;
+      safeEnd = m.index + m[0].length;
+      if (hasBalancedTags(rawHtml.slice(safeStart, safeEnd))) break;
+    }
+  } else {
+    // Even if balanced (plain text inside `<code>foo bar</code>`), don't split an enclosing `<code>` or `<a>`
+    const before = rawHtml.slice(Math.max(0, safeStart - 160), safeStart);
+    const lastOpen = before.match(/<(code|a)\b[^>]*>(?:(?!<\/\1>)[\s\S])*$/i);
+    if (lastOpen) {
+      const closeTag = `</${lastOpen[1].toLowerCase()}>`;
+      const closePos = rawHtml.toLowerCase().indexOf(closeTag, safeEnd);
+      if (closePos >= 0 && closePos - safeEnd < 160) {
+        safeStart -= lastOpen[0].indexOf('>') + 1 <= lastOpen[0].length ? 0 : 0;
+        safeEnd = closePos + closeTag.length;
+      }
+    }
+  }
+
+  return { safeStart, safeEnd };
+}
+
+/**
+ * Finds the cleanest HTML5-valid insertion point for `<div class="sticky-note pa-sticky-note">`:
+ * - Inside `<li>...</li>`, `<td>...</td>`, `<blockquote>...</blockquote>`, or `<div class="qa-layer">...</div>`: right before closing tag
+ * - Inside `<p>...</p>` or `<h1>..<h6>`: right AFTER `</p>` or `</hN>` (since `<div>` inside `<p>` is invalid HTML5!)
+ */
+function findCardInsertionOffset(rawHtml: string, afterOffset: number): { offset: number; indent: string } {
+  const closeBlockRe = /<\/(li|p|h[1-6]|blockquote|td|dd)\s*>/gi;
+  closeBlockRe.lastIndex = afterOffset;
+  const m = closeBlockRe.exec(rawHtml);
+  if (m) {
+    const tag = m[1].toLowerCase();
+    const lineStart = rawHtml.lastIndexOf('\n', m.index) + 1;
+    const indentMatch = rawHtml.slice(lineStart, m.index).match(/^[ \t]*/);
+    const indent = indentMatch ? indentMatch[0] : '  ';
+    if (tag === 'p' || tag.startsWith('h')) {
+      return { offset: m.index + m[0].length, indent };
+    }
+    return { offset: m.index, indent: indent + '  ' };
+  }
+  return { offset: afterOffset, indent: '  ' };
+}
+
+export function findBalancedElementEnd(rawHtml: string, openTagOffset: number, tagName: string): number {
+  const re = new RegExp(`<\\/?${tagName}\\b[^>]*>`, 'gi');
+  re.lastIndex = openTagOffset;
+  let depth = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(rawHtml)) !== null) {
+    const token = m[0];
+    if (token.endsWith('/>')) continue;
+    if (token.startsWith('</')) {
+      depth--;
+      if (depth === 0) return m.index + token.length;
+    } else {
+      depth++;
+    }
+  }
+  return -1;
+}
+
+export function findElementRangeById(
+  rawHtml: string,
+  tagName: string,
+  elementId: string
+): { start: number; end: number } | null {
+  const escapedId = elementId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const openRe = new RegExp(`<${tagName}\\b[^>]*\\bid=["']${escapedId}["'][^>]*>`, 'i');
+  const m = openRe.exec(rawHtml);
+  if (!m) return null;
+  const end = findBalancedElementEnd(rawHtml, m.index, tagName);
+  if (end < 0) return null;
+  return { start: m.index, end };
+}
+
+export function ensureSelfContainedRuntimeInjected(rawHtml: string): string {
+  let updated = rawHtml;
+
+  if (!updated.includes(`id="${PIN_AGENT_STYLE_ID}"`)) {
+    const styleTag = getSelfContainedStyleTag();
+    const headClose = updated.search(/<\/head\s*>/i);
+    if (headClose >= 0) {
+      updated = updated.slice(0, headClose) + `  ${styleTag}\n` + updated.slice(headClose);
+    } else {
+      updated = `${styleTag}\n` + updated;
+    }
+  }
+
+  if (!updated.includes(`id="${PIN_AGENT_SCRIPT_ID}"`)) {
+    const scriptTag = getSelfContainedScriptTag();
+    const bodyClose = updated.search(/<\/body\s*>/i);
+    if (bodyClose >= 0) {
+      updated = updated.slice(0, bodyClose) + `  ${scriptTag}\n` + updated.slice(bodyClose);
+    } else {
+      updated = updated + `\n${scriptTag}\n`;
+    }
+  }
+
+  return updated;
+}
+
+export function applyNotePatchToHtmlString(
+  rawHtml: string,
+  note: StickyNotePayload,
+  mode: 'insert' | 'update' | 'delete' = 'insert',
+  defaultTheme: NoteTheme = 'amber'
+): string {
+  if (mode === 'delete') {
+    return removeNoteFromHtmlString(rawHtml, note.id);
+  }
+
+  // Update existing note in place if mode === 'update' or note ID already exists in file
+  const existingCard = findElementRangeById(rawHtml, 'div', note.id);
+  if (mode === 'update' || existingCard) {
+    if (!existingCard) {
+      throw new Error(`未在 HTML 中找到待更新的便签 #${note.id}`);
+    }
+    const newCard = renderStickyNoteCardHtml(note, defaultTheme);
+    let updated = rawHtml.slice(0, existingCard.start) + newCard + rawHtml.slice(existingCard.end);
+
+    // Update inline button badge title as well
+    const escapedId = note.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const btnRe = new RegExp(
+      `<button\\b[^>]*\\bdata-note=["']${escapedId}["'][^>]*>[\\s\\S]*?<\\/button>`,
+      'i'
+    );
+    const safeBadge = note.badgeTitle.replace(/^📌\s*/, '').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    updated = updated.replace(
+      btnRe,
+      `<button type="button" class="note-ref pa-note-ref" data-note="${note.id}" aria-expanded="false">📌 ${safeBadge} <span class="note-arrow">▾</span></button>`
+    );
+    return ensureSelfContainedRuntimeInjected(updated);
+  }
+
+  // Insert mode: locate selected text anchor surgically
+  const match = locateTextQuoteInHtml(rawHtml, note.anchor);
+  if (!match) {
+    throw new Error(`无法在原 HTML 文件中唯一定位选中文本：「${note.anchor.exact.slice(0, 40)}」`);
+  }
+
+  const { safeStart, safeEnd } = normalizeBalancedInlineBounds(
+    rawHtml,
+    match.rawStart,
+    match.rawEnd
+  );
+  const targetSlice = rawHtml.slice(safeStart, safeEnd);
+  const canWrapHighlight = hasBalancedTags(targetSlice);
+
+  const cardHtml = renderStickyNoteCardHtml(note, defaultTheme);
+  let withInlineRef: string;
+  let afterInlineOffset: number;
+
+  if (canWrapHighlight) {
+    const inlineReplacement = renderInlineAnchorHtml(targetSlice, note);
+    withInlineRef = rawHtml.slice(0, safeStart) + inlineReplacement + rawHtml.slice(safeEnd);
+    afterInlineOffset = safeStart + inlineReplacement.length;
+  } else {
+    // Selection crossed non-trivial tag boundaries: insert 📌 button cleanly at safeEnd without risking broken <mark>
+    const btnOnly = renderInlineAnchorHtml('', note).replace(
+      /^<mark[^>]*><\/mark>/,
+      ''
+    );
+    withInlineRef = rawHtml.slice(0, safeEnd) + btnOnly + rawHtml.slice(safeEnd);
+    afterInlineOffset = safeEnd + btnOnly.length;
+  }
+
+  const { offset: cardOffset, indent } = findCardInsertionOffset(withInlineRef, afterInlineOffset);
+  const indentedCard =
+    '\n' +
+    cardHtml
+      .split('\n')
+      .map((line) => indent + line)
+      .join('\n') +
+    '\n';
+
+  const withCard =
+    withInlineRef.slice(0, cardOffset) + indentedCard + withInlineRef.slice(cardOffset);
+
+  return ensureSelfContainedRuntimeInjected(withCard);
+}
+
+export function removeNoteFromHtmlString(rawHtml: string, noteId: string): string {
+  let updated = rawHtml;
+  const cardRange = findElementRangeById(updated, 'div', noteId);
+  if (cardRange) {
+    updated = updated.slice(0, cardRange.start).replace(/[ \t]*$/, '') + updated.slice(cardRange.end);
+  }
+  const escapedId = noteId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const btnRe = new RegExp(
+    `<button\\b[^>]*\\bdata-note=["']${escapedId}["'][^>]*>[\\s\\S]*?<\\/button>`,
+    'gi'
+  );
+  updated = updated.replace(btnRe, '');
+  const markRe = new RegExp(
+    `<mark\\b[^>]*\\bclass=["'][^"']*pa-highlight[^"']*["'][^>]*\\bdata-note=["']${escapedId}["'][^>]*>([\\s\\S]*?)<\\/mark>`,
+    'gi'
+  );
+  updated = updated.replace(markRe, '$1');
+  return updated;
+}
+
+export function assertSafeHtmlFilePath(filePath: string): string {
+  let normalized = filePath.trim();
+  if (normalized.startsWith('file://')) {
+    normalized = decodeURIComponent(new URL(normalized).pathname);
+    if (process.platform === 'win32' && /^\/[a-zA-Z]:/.test(normalized)) {
+      normalized = normalized.slice(1);
+    }
+  }
+  const resolved = path.resolve(normalized);
+  const ext = path.extname(resolved).toLowerCase();
+  if (ext !== '.html' && ext !== '.htm') {
+    throw new Error(`安全拒绝：仅允许回写本地 .html / .htm 文件 (收到: ${ext || '无后缀'})`);
+  }
+  return resolved;
+}
+
+export async function saveStickyNoteToHtmlFile(opts: {
+  filePath: string;
+  note: StickyNotePayload;
+  mode?: 'insert' | 'update' | 'delete';
+  theme?: NoteTheme;
+  createBackup?: boolean;
+}): Promise<{ savedPath: string; backupPath?: string }> {
+  const safePath = assertSafeHtmlFilePath(opts.filePath);
+  const rawHtml = await fs.readFile(safePath, 'utf8');
+
+  let backupPath: string | undefined;
+  if (opts.createBackup !== false) {
+    const backupDir = path.join(path.dirname(safePath), '.pin-backup');
+    await fs.mkdir(backupDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    backupPath = path.join(backupDir, `${path.basename(safePath)}.${stamp}.bak`);
+    await fs.writeFile(backupPath, rawHtml, 'utf8');
+  }
+
+  const patched = applyNotePatchToHtmlString(
+    rawHtml,
+    opts.note,
+    opts.mode || 'insert',
+    opts.theme || 'amber'
+  );
+
+  const tmpPath = `${safePath}.pin-tmp.${process.pid}`;
+  await fs.writeFile(tmpPath, patched, 'utf8');
+  await fs.rename(tmpPath, safePath);
+
+  return { savedPath: safePath, backupPath };
+}

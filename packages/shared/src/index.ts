@@ -1,0 +1,275 @@
+export type GlobalProxyMode = 'url' | 'shell';
+
+export interface GlobalProxyConfig {
+  /** 'url' injects HTTP(S)_PROXY/ALL_PROXY directly (cross-platform); 'shell' runs a shell pre-hook such as `proxy_on`. */
+  mode: GlobalProxyMode;
+  /** HTTP/HTTPS proxy URL, e.g. http://127.0.0.1:7890 */
+  httpProxy: string;
+  /** Optional SOCKS5 proxy URL, e.g. socks5://127.0.0.1:1080 */
+  socksProxy?: string;
+  /** Optional shell init snippet for geek workflows, e.g. `proxy_on` */
+  shellInit?: string;
+  /** Comma-separated bypass hosts so loopback & intranet traffic never break */
+  noProxy: string;
+  /** Timeout in ms when probing local proxy port in 'auto' mode */
+  probeTimeoutMs: number;
+}
+
+/**
+ * Per-agent proxy strategy:
+ * - 'off': Explicitly strip all proxy env vars (pure direct connection)
+ * - 'on': Force enable global proxy config
+ * - 'auto': Probe local proxy port first; enable only if reachable, otherwise fall back to direct
+ * - 'custom': Use agent's own `customProxyUrl`
+ */
+export type AgentProxyMode = 'off' | 'on' | 'auto' | 'custom';
+
+export type AgentProtocol = 'stream-json' | 'custom-template';
+
+export interface AgentProfile {
+  id: string;
+  name: string;
+  /** Binary name in PATH or absolute path (e.g. 'agy', 'claude', 'opencode', 'gemini', 'codex') */
+  command: string;
+  enabled: boolean;
+  protocol: AgentProtocol;
+  proxyMode: AgentProxyMode;
+  customProxyUrl?: string;
+  /** Default to read-only codebase inspection mode so Q&A never mutates source repos */
+  readOnlyDefault: boolean;
+  /** Optional model override */
+  model?: string;
+  /** Custom per-agent env vars (e.g. ANTHROPIC_BASE_URL) */
+  env?: Record<string, string>;
+  /** Custom CLI args template when protocol === 'custom-template'. Placeholders: {{prompt}}, {{workspace}}, {{sessionId}} */
+  argsTemplate?: string[];
+}
+
+export type IdeScheme = 'vscode' | 'cursor' | 'idea' | 'antigravity';
+
+export interface WorkspaceAlias {
+  /** Logical repo name stored in HTML (e.g. 'summary-agent-chat') — prevents leaking local private paths */
+  alias: string;
+  /** Machine-local absolute directory path stored ONLY in ~/.pin-agent/config.json */
+  path: string;
+  ideScheme?: IdeScheme;
+}
+
+export type NoteTheme = 'amber' | 'clean' | 'margin';
+
+export interface DistillTemplate {
+  id: string;
+  name: string;
+  description: string;
+  systemPrompt: string;
+}
+
+export interface TextQuoteAnchor {
+  /** Exact selected text fragment */
+  exact: string;
+  /** Up to 36 chars immediately preceding selection */
+  prefix: string;
+  /** Up to 36 chars immediately following selection */
+  suffix: string;
+  /** Optional CSS/ID hint of enclosing block (li, p, section#id, etc.) */
+  blockHint?: string;
+}
+
+export interface StickyNotePayload {
+  id: string;
+  /** Short badge text shown inline: e.g. '为啥排除 proto/fluent 能压 Metaspace' */
+  badgeTitle: string;
+  /** Full header title inside expanded sticky note card */
+  cardTitle: string;
+  /** Verified codebase source citation, e.g. 'starter/pom.xml:58-76 · ce5100a5a' */
+  sourceBadge?: string;
+  /** One-sentence takeaway HTML (.sn-lead) */
+  leadHtml?: string;
+  /** Main sticky note HTML body (lists, tables, pre.sn-diagram, .sn-talk, etc.) */
+  bodyHtml: string;
+  anchor: TextQuoteAnchor;
+  agentId: string;
+  /** CLI session/conversation ID for seamless `--resume` follow-up days later */
+  sessionId?: string;
+  /** Logical repo alias (no absolute path leak!) */
+  repoAlias?: string;
+  theme?: NoteTheme;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PinAgentConfig {
+  version: number;
+  port: number;
+  host: string;
+  defaultAgentId: string;
+  defaultTheme: NoteTheme;
+  defaultTemplateId: string;
+  createBackupOnWrite: boolean;
+  proxy: GlobalProxyConfig;
+  agents: AgentProfile[];
+  workspaces: WorkspaceAlias[];
+  templates: DistillTemplate[];
+}
+
+export interface ChatTurnRequest {
+  agentId: string;
+  prompt: string;
+  /** Optional session override: 'off' | 'on' | 'auto' | 'custom' from drawer capsule toggle */
+  proxyOverride?: AgentProxyMode;
+  readOnly?: boolean;
+  repoAliases?: string[];
+  sessionId?: string;
+  htmlContext?: {
+    filePath?: string;
+    pageTitle?: string;
+    selectedText?: string;
+    surroundingText?: string;
+    sectionHeading?: string;
+  };
+}
+
+export type ChatStreamEvent =
+  | { type: 'meta'; agentId: string; proxyActive: boolean; proxyDetail: string; commandPreview: string }
+  | { type: 'session'; sessionId: string }
+  | { type: 'thought'; delta: string }
+  | { type: 'tool'; name: string; summary?: string }
+  | { type: 'delta'; text: string }
+  | { type: 'done'; fullText: string; sessionId?: string }
+  | { type: 'error'; message: string };
+
+export interface DistillNoteRequest {
+  agentId: string;
+  proxyOverride?: AgentProxyMode;
+  templateId?: string;
+  repoAliases?: string[];
+  sessionId?: string;
+  selectedText: string;
+  question: string;
+  answerMarkdown: string;
+}
+
+export interface DistilledNoteDraft {
+  badgeTitle: string;
+  cardTitle: string;
+  sourceBadge?: string;
+  leadHtml: string;
+  bodyHtml: string;
+}
+
+export interface SaveNoteToHtmlRequest {
+  filePath: string;
+  note: StickyNotePayload;
+  theme?: NoteTheme;
+  /** If true, updates an existing sticky note with `note.id` in place */
+  mode?: 'insert' | 'update' | 'delete';
+}
+
+export const DEFAULT_NO_PROXY =
+  'localhost,127.0.0.1,::1,.local,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16';
+
+export const BUILTIN_TEMPLATES: DistillTemplate[] = [
+  {
+    id: 'codebase-vernacular',
+    name: '源码铁证 · 大白话便签（推荐）',
+    description: '一句话直觉破题 + 真实源码文件:行号徽章 + 原理对比表/ASCII图 + 核心要点',
+    systemPrompt: `你是一个顶级源码考证与技术写作专家。请把问答结论提炼为一张高密度、大白话、有源码铁证的 HTML 便签 JSON。
+严格要求：
+1. 只引用真实核实过的文件名、行号或提交信息填入 sourceBadge（若无源码引用则留空字符串）。
+2. 输出必须是合法 JSON 对象，字段如下：
+   - "badgeTitle": 14字以内的极简短标题（用于行内 📌 胶囊按钮，不要带 emoji）
+   - "cardTitle": 便签展开卡片的完整问题标题（不要带 📌 前缀）
+   - "sourceBadge": 源码位置徽章（如 "GatewayDrainLifecycle.java:405-431"）
+   - "leadHtml": 一句话直觉破题（支持 <code> 和 <strong> 标签，以 "💡 一句话破题：" 开头）
+   - "bodyHtml": 结构化正文 HTML 片段，仅允许使用 <p>, <ul>, <ol>, <li>, <strong>, <code>, <pre class="sn-diagram">, <table class="sn-table"><thead><tbody><tr><th><td>, <div class="sn-talk"> 标签。禁止输出 markdown 代码围栏！`
+  },
+  {
+    id: 'paper-deep-dive',
+    name: '论文 / 底层文档精读便签',
+    description: '术语直觉翻译 + 前置背景补齐 + 推导步骤与边界条件',
+    systemPrompt: `请将问答结论提炼为一张“论文与技术文档精读便签” JSON。
+输出严格为 JSON 对象：
+- "badgeTitle": 14字以内核心概念短标题
+- "cardTitle": 完整追问标题
+- "sourceBadge": 章节或参考文献出处（可选）
+- "leadHtml": "💡 核心直觉：" 开头的一句话本质解释（可用 <code>/<strong>）
+- "bodyHtml": 使用 <p>, <ul>, <li>, <code>, <pre class="sn-diagram"> 拆解背景、推导逻辑与边界条件。不要输出 markdown。`
+  },
+  {
+    id: 'concise-qa',
+    name: '极简问答折叠卡片',
+    description: '保留原始关键结论与代码片段，精炼折叠',
+    systemPrompt: `请将问答精炼为简洁清晰的 HTML 便签 JSON（字段：badgeTitle, cardTitle, sourceBadge, leadHtml, bodyHtml）。保持原汁原味的关键结论与代码引用，bodyHtml 仅用语义化 HTML 标签。`
+  }
+];
+
+export const BUILTIN_AGENTS: AgentProfile[] = [
+  {
+    id: 'agy',
+    name: 'Antigravity (agy)',
+    command: 'agy',
+    enabled: true,
+    protocol: 'stream-json',
+    proxyMode: 'auto',
+    readOnlyDefault: true
+  },
+  {
+    id: 'claude',
+    name: 'Claude Code (cc)',
+    command: 'claude',
+    enabled: true,
+    protocol: 'stream-json',
+    proxyMode: 'off',
+    readOnlyDefault: true
+  },
+  {
+    id: 'opencode',
+    name: 'OpenCode',
+    command: 'opencode',
+    enabled: true,
+    protocol: 'stream-json',
+    proxyMode: 'off',
+    readOnlyDefault: true
+  },
+  {
+    id: 'gemini',
+    name: 'Gemini CLI',
+    command: 'gemini',
+    enabled: true,
+    protocol: 'stream-json',
+    proxyMode: 'auto',
+    readOnlyDefault: true
+  },
+  {
+    id: 'codex',
+    name: 'OpenAI Codex',
+    command: 'codex',
+    enabled: true,
+    protocol: 'stream-json',
+    proxyMode: 'auto',
+    readOnlyDefault: true
+  }
+];
+
+export function createDefaultConfig(): PinAgentConfig {
+  return {
+    version: 1,
+    port: 17321,
+    host: '127.0.0.1',
+    defaultAgentId: 'agy',
+    defaultTheme: 'amber',
+    defaultTemplateId: 'codebase-vernacular',
+    createBackupOnWrite: true,
+    proxy: {
+      mode: 'url',
+      httpProxy: 'http://127.0.0.1:7890',
+      socksProxy: '',
+      shellInit: 'proxy_on',
+      noProxy: DEFAULT_NO_PROXY,
+      probeTimeoutMs: 600
+    },
+    agents: structuredClone(BUILTIN_AGENTS),
+    workspaces: [],
+    templates: structuredClone(BUILTIN_TEMPLATES)
+  };
+}

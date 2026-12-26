@@ -1,0 +1,247 @@
+import net from 'node:net';
+import { describe, expect, it } from 'vitest';
+import { createDefaultConfig, type StickyNotePayload } from '@pin-agent/shared';
+import {
+  buildShellWrappedSpawn,
+  resolveProxyForAgent
+} from '../proxy.js';
+import {
+  buildCliInvocation,
+  parseCliOutputLine,
+  type StreamParserState
+} from '../cli-runner.js';
+import {
+  applyNotePatchToHtmlString
+} from '../html-patcher.js';
+import { startBridgeServer } from '../server.js';
+
+describe('On-demand per-agent proxy isolation', () => {
+  it('strips inherited proxy env vars when agent proxyMode is off', async () => {
+    const cfg = createDefaultConfig();
+    const claude = cfg.agents.find((a) => a.id === 'claude')!;
+    claude.proxyMode = 'off';
+    claude.env = { ANTHROPIC_BASE_URL: 'https://internal.gateway.local' };
+
+    const dirtyParentEnv: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin',
+      HTTP_PROXY: 'http://127.0.0.1:7890',
+      HTTPS_PROXY: 'http://127.0.0.1:7890',
+      all_proxy: 'socks5://127.0.0.1:7891'
+    };
+
+    const res = await resolveProxyForAgent(cfg, claude, undefined, dirtyParentEnv);
+    expect(res.proxyActive).toBe(false);
+    expect(res.env.HTTP_PROXY).toBeUndefined();
+    expect(res.env.HTTPS_PROXY).toBeUndefined();
+    expect(res.env.all_proxy).toBeUndefined();
+    expect(res.env.ANTHROPIC_BASE_URL).toBe('https://internal.gateway.local');
+  });
+
+  it('auto-detects live vs offline proxy port in auto mode', async () => {
+    const server = net.createServer();
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const port = (server.address() as net.AddressInfo).port;
+
+    const cfg = createDefaultConfig();
+    cfg.proxy.mode = 'url';
+    cfg.proxy.httpProxy = `http://127.0.0.1:${port}`;
+    const agy = cfg.agents.find((a) => a.id === 'agy')!;
+    agy.proxyMode = 'auto';
+
+    // 1. Port is alive -> proxy activated + NO_PROXY enforced
+    const online = await resolveProxyForAgent(cfg, agy, undefined, {});
+    expect(online.proxyActive).toBe(true);
+    expect(online.env.HTTP_PROXY).toBe(`http://127.0.0.1:${port}`);
+    expect(online.env.NO_PROXY).toContain('127.0.0.1');
+
+    // 2. Close proxy port -> auto degrades cleanly to direct
+    await new Promise<void>((r) => server.close(() => r()));
+    const offline = await resolveProxyForAgent(cfg, agy, undefined, {
+      HTTP_PROXY: `http://127.0.0.1:${port}`
+    });
+    expect(offline.proxyActive).toBe(false);
+    expect(offline.env.HTTP_PROXY).toBeUndefined();
+  });
+
+  it('guards shell hook functions like proxy_on safely across machines', () => {
+    const wrapped = buildShellWrappedSpawn('agy', ['-p', '--mode', 'plan'], 'proxy_on');
+    expect(wrapped.args[0]).toBe('-ic');
+    expect(wrapped.args[1]).toContain('type proxy_on >/dev/null 2>&1 && proxy_on || true');
+    expect(wrapped.args[1]).toContain("exec 'agy' '-p' '--mode' 'plan'");
+  });
+});
+
+describe('Multi-CLI invocation & stream parser', () => {
+  it('builds read-only & session-resuming invocations for agy, claude, opencode, gemini, codex', () => {
+    const cfg = createDefaultConfig();
+    const agy = buildCliInvocation(
+      cfg.agents.find((a) => a.id === 'agy')!,
+      'explain SmartLifecycle',
+      ['/repo/backend'],
+      true,
+      'conv-123'
+    );
+    expect(agy.args).toEqual([
+      '-p',
+      '--output-format',
+      'stream-json',
+      '--mode',
+      'plan',
+      '--add-dir',
+      '/repo/backend',
+      '--resume',
+      'conv-123'
+    ]);
+    expect(agy.stdinText).toBe('explain SmartLifecycle');
+
+    const cc = buildCliInvocation(
+      cfg.agents.find((a) => a.id === 'claude')!,
+      'check pom.xml',
+      ['/repo/backend'],
+      true,
+      'sess-456'
+    );
+    expect(cc.args).toContain('--permission-mode');
+    expect(cc.args).toContain('plan');
+    expect(cc.args).toContain('--resume');
+    expect(cc.args).toContain('sess-456');
+
+    const oc = buildCliInvocation(
+      cfg.agents.find((a) => a.id === 'opencode')!,
+      'hello',
+      ['/repo/backend'],
+      true,
+      'oc-789'
+    );
+    expect(oc.args).toEqual(['run', '--format', 'json', '--session', 'oc-789', 'hello']);
+  });
+
+  it('normalizes streaming NDJSON deltas, tool calls, and session IDs without duplication', () => {
+    const state: StreamParserState = { emittedIncrementalDelta: false, fullText: '' };
+
+    const e1 = parseCliOutputLine(
+      JSON.stringify({
+        type: 'stream_event',
+        session_id: 'sid-001',
+        event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hello ' } }
+      }),
+      state
+    );
+    expect(e1).toEqual([
+      { type: 'session', sessionId: 'sid-001' },
+      { type: 'delta', text: 'Hello ' }
+    ]);
+
+    const e2 = parseCliOutputLine(
+      JSON.stringify({
+        type: 'stream_event',
+        event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'World' } }
+      }),
+      state
+    );
+    expect(e2).toEqual([{ type: 'delta', text: 'World' }]);
+
+    // Final result should not duplicate already-streamed incremental text
+    const e3 = parseCliOutputLine(
+      JSON.stringify({ type: 'result', result: 'Hello World' }),
+      state
+    );
+    expect(e3).toEqual([]);
+    expect(state.fullText).toBe('Hello World');
+  });
+});
+
+describe('Surgical HTML patcher & self-contained runtime injection', () => {
+  const sampleHtml = `<!DOCTYPE html>
+<html>
+<head>
+  <title>Test Book</title>
+</head>
+<body>
+  <ul>
+    <li>第一段：<code>pom.xml</code> 主动排除 Kubernetes Client 的 <code>proto</code> / <code>fluent</code> 大包压低 Metaspace 元空间占用，规避风险。</li>
+  </ul>
+</body>
+</html>`;
+
+  const sampleNote: StickyNotePayload = {
+    id: 'note-pa-test1',
+    badgeTitle: '为啥排除 proto/fluent',
+    cardTitle: '为啥排除 proto/fluent 能压低 Metaspace？',
+    sourceBadge: 'starter/pom.xml:58-76',
+    leadHtml: '💡 一句话破题：砍掉 6,726 个无用生成类。',
+    bodyHtml: '<p>实测节省 15MB 字节码加载。</p>',
+    anchor: {
+      exact: 'pom.xml 主动排除 Kubernetes Client 的 proto / fluent 大包压低 Metaspace 元空间占用',
+      prefix: '第一段：',
+      suffix: '，规避风险。'
+    },
+    agentId: 'agy',
+    sessionId: 'conv-abc-123',
+    repoAlias: 'summary-agent-chat',
+    theme: 'amber',
+    createdAt: '2026-12-26T00:00:00Z',
+    updatedAt: '2026-12-26T00:00:00Z'
+  };
+
+  it('inserts, updates, and deletes a sticky note across inline <code> tags without leaking paths', () => {
+    // 1. Insert
+    const inserted = applyNotePatchToHtmlString(sampleHtml, sampleNote, 'insert', 'amber');
+    expect(inserted).toContain('id="pin-agent-runtime-style"');
+    expect(inserted).toContain('id="pin-agent-runtime-script"');
+    expect(inserted).toContain('<mark class="pa-highlight" data-note="note-pa-test1"><code>pom.xml</code>');
+    expect(inserted).toContain('📌 为啥排除 proto/fluent');
+    expect(inserted).toContain('data-session-id="conv-abc-123"');
+    expect(inserted).toContain('data-repo="summary-agent-chat"');
+    expect(inserted).not.toContain('/Users/');
+
+    // 2. Update in place
+    const updated = applyNotePatchToHtmlString(
+      inserted,
+      { ...sampleNote, badgeTitle: '更新后的短标题', bodyHtml: '<p>补充追问结论。</p>' },
+      'update',
+      'clean'
+    );
+    expect(updated).toContain('📌 更新后的短标题');
+    expect(updated).toContain('补充追问结论。');
+    expect(updated).toContain('data-pa-theme="clean"');
+
+    // 3. Delete cleanly
+    const deleted = applyNotePatchToHtmlString(updated, sampleNote, 'delete');
+    expect(deleted).not.toContain('id="note-pa-test1"');
+    expect(deleted).not.toContain('class="pa-highlight"');
+    expect(deleted).toContain('<code>pom.xml</code> 主动排除 Kubernetes Client');
+  });
+});
+
+describe('Bridge server security guardrails', () => {
+  it('blocks untrusted web Origins (403) while allowing Chrome Extension Origin & Bearer token', async () => {
+    const prevHome = process.env.PIN_AGENT_HOME;
+    process.env.PIN_AGENT_HOME = `/tmp/pin-agent-test-${Date.now()}`;
+    const handle = await startBridgeServer({ port: 0 });
+
+    try {
+      const base = `http://${handle.host}:${handle.port}`;
+
+      // Evil website CSRF attempt -> 403 Forbidden
+      const evilResp = await fetch(`${base}/api/config`, {
+        headers: { Origin: 'https://evil-attacker.example' }
+      });
+      expect(evilResp.status).toBe(403);
+
+      // Genuine Chrome Extension background origin + custom header -> 200 OK
+      const extResp = await fetch(`${base}/api/config`, {
+        headers: {
+          Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop',
+          'X-Pin-Agent-Client': 'extension'
+        }
+      });
+      expect(extResp.status).toBe(200);
+      const extJson = (await extResp.json()) as { ok: boolean };
+      expect(extJson.ok).toBe(true);
+    } finally {
+      await handle.close();
+      process.env.PIN_AGENT_HOME = prevHome;
+    }
+  });
+});

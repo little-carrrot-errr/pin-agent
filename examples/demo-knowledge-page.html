@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="pin-agent:repo" content="pin-agent" />
+  <title>PinAgent Demo · 本地 HTML 知识精读与源码考证示例页</title>
+  <style>
+    body {
+      max-width: 860px;
+      margin: 40px auto;
+      padding: 0 24px 80px;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif;
+      line-height: 1.75;
+      color: #0f172a;
+      background: #f8fafc;
+    }
+    .hero {
+      background: linear-gradient(135deg, #0f172a 0%, #1e3a5f 100%);
+      color: #f8fafc;
+      padding: 24px 28px;
+      border-radius: 14px;
+      margin-bottom: 24px;
+    }
+    .hero h1 { margin: 0 0 8px; font-size: 22px; color: #fde68a; }
+    .hero p { margin: 0; font-size: 14px; color: #cbd5e1; }
+    .card {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 12px;
+      padding: 22px 26px;
+      margin-bottom: 18px;
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
+    }
+    code {
+      background: #eef2ff;
+      color: #1e40af;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 0.9em;
+    }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <h1>📌 PinAgent 本地知识双向互联测试页</h1>
+    <p>用鼠标划词选中下方任意一句话 → 点击弹出的「📌 问本地 Agent」→ 在右侧抽屉对话考证源码 → 一键钉入段落写回本 HTML！</p>
+  </div>
+
+  <section class="card">
+    <h2>1. 为什么采用可见文本投影 (Visible Text Projection) 做增量补丁？</h2>
+    <ul>
+      <li>在阅读复杂技术 HTML 时，一句话内部往往穿插了多个行内标签，例如 <code>&lt;code&gt;SmartLifecycle&lt;/code&gt;</code> 与实体字符 <code>&amp;times;</code>；如果直接用纯字符串查找，一旦跨过标签就会匹配失败。</li>
+      <li>PinAgent 的 <code>html-patcher.ts</code> 通过建立可见字符到原始 HTML 字节偏移量的精确映射，配合 W3C <code>TextQuoteSelector</code> 前后缀评分，实现零格式破坏的外科手术式落盘。</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>2. 按需代理隔离 (Per-Agent On-Demand Proxy Isolation)</h2>
+    <p>本地守护桥自身保持无代理运行，仅在拉起特定 CLI 子进程时按需注入 <code>HTTP_PROXY</code> 或执行 <code>proxy_on</code>，并在 <code>auto</code> 模式下通过毫秒级 TCP 探活自动在直连与代理间无感切换。</p>
+  </section>
+</body>
+</html>

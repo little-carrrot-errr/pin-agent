@@ -1,0 +1,20 @@
+{
+  "name": "@pin-agent/extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Chrome MV3 Extension for PinAgent: select text on local HTML pages, chat with local CLI agents, and save self-contained sticky notes.",
+  "dependencies": {
+    "@pin-agent/html-runtime": "workspace:*",
+    "@pin-agent/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.308",
+    "esbuild": "^0.25.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "clean": "rm -rf dist"
+  }
+}

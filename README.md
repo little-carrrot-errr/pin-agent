@@ -1,0 +1,93 @@
+# 📌 PinAgent
+
+[简体中文文档](./README.zh-CN.md) | **English**
+
+**Pin local CLI Agent insights (`agy`, `Claude Code`, `OpenCode`, `Gemini CLI`, `Codex`) directly onto any local HTML page as 100% self-contained, cloud-drive-portable sticky notes.**
+
+When reading local `.html` technical books, offline documentation, arXiv HTML papers, or exported notes, switching to a terminal, toggling proxy scripts (`proxy_on`), launching a CLI agent in the right codebase repo, and manually copying answers back breaks your reading flow—and loses bidirectional context.
+
+**PinAgent** closes the entire loop inside Chrome while keeping every `.html` file **100% self-contained (zero external server needed to read or expand notes anywhere)**.
+
+---
+
+## ✨ Key Features
+
+- **🖱️ Select-to-Ask in Chrome (`file://` & localhost)**: Highlight any phrase on a local HTML page to open a Shadow-DOM isolated margin chat drawer right beside your reading view.
+- **🤖 Universal Multi-CLI Agent Adapter**: Out-of-the-box support for **Antigravity (`agy`)**, **Claude Code (`claude` / `cc`)**, **OpenCode (`opencode`)**, **Gemini CLI (`gemini`)**, **OpenAI Codex (`codex`)**, plus any custom CLI command template.
+- **🌐 Visual On-Demand Proxy Isolation**:
+  - Configure HTTP/SOCKS5 proxy URLs or shell pre-hooks (e.g., `proxy_on`) directly inside the Extension Settings UI—no terminal config editing required.
+  - **Per-CLI Strategy**: Set `agy` to `Auto` (probes local proxy port in `<30ms`—uses proxy when online, automatically falls back to direct on other networks/machines!) while keeping `claude` or `opencode` on `Off` (explicitly strips all proxy env vars so intranet gateways never break), or toggle live from the chat drawer header.
+- **🔗 4-Way Bidirectional Linking**:
+  1. **Text ↔ Sticky Note**: Inline `<mark>` highlight + `📌` capsule badge (`<button class="note-ref pa-note-ref">`) + expandable sticky card + floating bottom-right `🗂️ Notes TOC`.
+  2. **Sticky Note ↔ CLI Session (`--resume`)**: Stores `data-agent` & `data-session-id` on the sticky note. Days later, click **`💬 Follow-up`** on any sticky note to resume that exact CLI session with full prior codebase context and update the note in place!
+  3. **Sticky Note ↔ Local IDE**: Click verified source badges (e.g. `GatewayDrainLifecycle.java:405`) to jump straight to that file and line in IntelliJ IDEA, VS Code, Cursor, or Antigravity.
+- **☁️ 100% Cloud-Drive Portable & Zero Privacy Leak**:
+  - Surgically patches only the target sentence and injects a **~4KB zero-dependency vanilla CSS+JS runtime** into the `.html` file (with automatic `.pin-backup/` snapshots).
+  - Drop the `.html` file onto **iCloud, Google Drive, OneDrive, Notion/Feishu, or open on mobile**: all highlights, `📌` sticky notes, themes (`Amber`, `Clean Light/Dark`, `Academic Margin`), and TOC navigation work natively offline without the extension!
+  - **Privacy by Design**: Proxy credentials and machine-local paths (`/Users/you/...`) stay strictly in `~/.pin-agent/config.json` (`0600`). Only logical repo aliases (`data-repo="my-service"`) and relative file citations are written into HTML.
+- **🔒 Safe by Default**:
+  - Loopback-only (`127.0.0.1`) Bridge protected by Extension Origin + custom preflight guard against web CSRF / DNS rebinding.
+  - Defaults to **Read-Only Codebase Inspection Mode** (`--mode plan` / `--permission-mode plan` / `--approval-mode plan` / `--sandbox read-only`) so Q&A never accidentally mutates your source repository.
+
+---
+
+## 🏗️ Monorepo Architecture
+
+```text
+pin-agent/
+├── packages/
+│   ├── shared/          # Shared TypeScript schemas, CLI presets, and distillation templates
+│   ├── html-runtime/    # ~4KB zero-dependency self-contained sticky-note CSS + JS runtime
+│   ├── bridge/          # Local daemon (127.0.0.1:17321): on-demand proxy, multi-CLI streaming, surgical HTML patcher
+│   └── extension/       # Chrome Manifest V3 extension: selection bubble, margin chat drawer, visual Settings Center
+├── skills/
+│   └── html-sticky-note/# Cross-CLI Skill for agy, Claude Code, and OpenCode
+└── examples/
+    └── demo-knowledge-page.html
+```
+
+---
+
+## 🚀 Quick Start
+
+### 1. Build & Start the Local Bridge
+
+```bash
+git clone https://github.com/little-carrrot-errr/pin-agent.git
+cd pin-agent
+pnpm install
+pnpm build
+
+# Diagnose detected CLI agents & proxy status
+node packages/bridge/dist/cli.js doctor
+
+# Start the local bridge daemon (listens on http://127.0.0.1:17321)
+pnpm start:bridge
+```
+
+### 2. Load the Chrome Extension
+
+1. Open `chrome://extensions` in Google Chrome.
+2. Enable **Developer mode** (top right).
+3. Click **Load unpacked** and select `packages/extension/dist`.
+4. Click **Details** on **PinAgent** and turn ON **"Allow access to file URLs"** (required so Chrome allows annotating local `file:///.../*.html` files).
+
+### 3. Configure Proxy, CLI Agents & Repo Aliases Visually
+
+1. Click the **📌 PinAgent** icon in Chrome → **⚙️ Settings**.
+2. Set your optional HTTP/SOCKS5 proxy URL (or shell hook like `proxy_on`) and click **⚡ Test Proxy Connectivity**.
+3. Choose per-CLI proxy mode (`Auto` / `On` / `Off` / `Custom`) and map your local source repositories to clean aliases (e.g. `my-backend` → `/path/to/repo`).
+4. Open `examples/demo-knowledge-page.html` (or any local `.html` file) in Chrome, select any sentence, and click **📌 Ask Local Agent**!
+
+### 4. (Optional) Install the Cross-CLI Skill
+
+```bash
+bash scripts/install-skill.sh
+```
+Links `html-sticky-note` into `~/.agents/skills/` and `~/.claude/skills/` so you can also ask `agy` or `claude` directly from your terminal to pin structured sticky notes into any local HTML file.
+
+---
+
+## 📄 License
+
+[MIT](./LICENSE) © Wang Zhuohang (`little-carrrot-errr`)

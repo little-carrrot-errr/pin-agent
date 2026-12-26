@@ -1,0 +1,337 @@
+import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import {
+  renderInlineAnchorHtml,
+  renderStickyNoteCardHtml
+} from '@pin-agent/html-runtime';
+import type {
+  ChatTurnRequest,
+  DistillNoteRequest,
+  PinAgentConfig,
+  SaveNoteToHtmlRequest
+} from '@pin-agent/shared';
+import {
+  detectInstalledAgents,
+  getConfigPath,
+  loadConfig,
+  loadOrCreateToken,
+  saveConfig
+} from './config-store.js';
+import { distillConversationToNote, runAgentChatStream } from './cli-runner.js';
+import { saveStickyNoteToHtmlFile } from './html-patcher.js';
+import { parseHostPortFromProxyUrl, probeTcpPort } from './proxy.js';
+
+export interface BridgeServerHandle {
+  server: http.Server;
+  host: string;
+  port: number;
+  token: string;
+  close: () => Promise<void>;
+}
+
+function isAuthorizedRequest(req: http.IncomingMessage, expectedToken: string): boolean {
+  const origin = req.headers.origin || '';
+  const clientHeader = req.headers['x-pin-agent-client'];
+  const authHeader = req.headers.authorization || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+
+  // 1. Valid Bearer token (CLI / automated tests / paired client)
+  if (bearer && bearer === expectedToken) {
+    return true;
+  }
+
+  // 2. Trusted browser extension background/options page origin + custom preflighted header
+  const isExtensionOrigin =
+    origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://');
+  if (isExtensionOrigin && clientHeader === 'extension') {
+    return true;
+  }
+
+  return false;
+}
+
+function setCorsHeaders(req: http.IncomingMessage, res: http.ServerResponse): void {
+  const origin = req.headers.origin || '';
+  if (origin.startsWith('chrome-extension://') || origin.startsWith('moz-extension://')) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+  }
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, Authorization, X-Pin-Agent-Client'
+  );
+}
+
+async function readJsonBody<T>(req: http.IncomingMessage, maxBytes = 4 * 1024 * 1024): Promise<T> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new Error('Request payload too large');
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8');
+  return (raw ? JSON.parse(raw) : {}) as T;
+}
+
+function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(payload));
+}
+
+export async function startBridgeServer(opts?: {
+  port?: number;
+  host?: string;
+}): Promise<BridgeServerHandle> {
+  const token = await loadOrCreateToken();
+  const initialCfg = await loadConfig();
+  const host = opts?.host || initialCfg.host || '127.0.0.1';
+  const requestedPort = opts?.port ?? initialCfg.port ?? 17321;
+
+  const server = http.createServer(async (req, res) => {
+    setCorsHeaders(req, res);
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url || '/', `http://${host}`);
+
+    // Public health probe (no sensitive info exposed)
+    if (req.method === 'GET' && url.pathname === '/api/health') {
+      sendJson(res, 200, {
+        ok: true,
+        service: 'pin-agent-bridge',
+        version: '0.1.0'
+      });
+      return;
+    }
+
+    if (!isAuthorizedRequest(req, token)) {
+      sendJson(res, 403, {
+        ok: false,
+        error:
+          'Forbidden: Requests must originate from the PinAgent browser extension or carry a valid Bearer token.'
+      });
+      return;
+    }
+
+    try {
+      // GET /api/config
+      if (req.method === 'GET' && url.pathname === '/api/config') {
+        const config = await loadConfig();
+        const detectedAgents = await detectInstalledAgents(config.agents);
+        sendJson(res, 200, {
+          ok: true,
+          configPath: getConfigPath(),
+          config,
+          detectedAgents
+        });
+        return;
+      }
+
+      // PUT /api/config
+      if (req.method === 'PUT' && url.pathname === '/api/config') {
+        const incoming = await readJsonBody<Partial<PinAgentConfig>>(req);
+        const current = await loadConfig();
+        const next: PinAgentConfig = {
+          ...current,
+          ...incoming,
+          host: '127.0.0.1', // Always enforce loopback binding for security
+          proxy: {
+            ...current.proxy,
+            ...(incoming.proxy || {})
+          },
+          agents: Array.isArray(incoming.agents) ? incoming.agents : current.agents,
+          workspaces: Array.isArray(incoming.workspaces) ? incoming.workspaces : current.workspaces,
+          templates: Array.isArray(incoming.templates) ? incoming.templates : current.templates
+        };
+        await saveConfig(next);
+        const detectedAgents = await detectInstalledAgents(next.agents);
+        sendJson(res, 200, { ok: true, config: next, detectedAgents });
+        return;
+      }
+
+      // POST /api/proxy/test
+      if (req.method === 'POST' && url.pathname === '/api/proxy/test') {
+        const body = await readJsonBody<{
+          httpProxy?: string;
+          socksProxy?: string;
+          probeTimeoutMs?: number;
+        }>(req);
+        const config = await loadConfig();
+        const proxyUrl = (
+          body.httpProxy ??
+          body.socksProxy ??
+          config.proxy.httpProxy ??
+          config.proxy.socksProxy ??
+          ''
+        ).trim();
+        const parsed = parseHostPortFromProxyUrl(proxyUrl);
+        if (!parsed) {
+          sendJson(res, 200, {
+            ok: true,
+            alive: false,
+            detail: '未填写有效的代理 URL (如 http://127.0.0.1:7890)'
+          });
+          return;
+        }
+        const probe = await probeTcpPort(
+          parsed.host,
+          parsed.port,
+          body.probeTimeoutMs || config.proxy.probeTimeoutMs || 800
+        );
+        sendJson(res, 200, {
+          ok: true,
+          alive: probe.alive,
+          host: parsed.host,
+          port: parsed.port,
+          latencyMs: probe.latencyMs,
+          detail: probe.alive
+            ? `代理端口在线 (${parsed.host}:${parsed.port} · ${probe.latencyMs}ms)`
+            : `代理端口未响应 (${parsed.host}:${parsed.port} · ${probe.error || 'offline'})`
+        });
+        return;
+      }
+
+      // POST /api/chat/stream (SSE)
+      if (req.method === 'POST' && url.pathname === '/api/chat/stream') {
+        const body = await readJsonBody<ChatTurnRequest>(req);
+        const config = await loadConfig();
+
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive'
+        });
+
+        const ac = new AbortController();
+        res.on('close', () => {
+          if (!res.writableEnded) ac.abort();
+        });
+
+        const writeEvent = (ev: unknown) => {
+          if (!res.writableEnded) {
+            res.write(`data: ${JSON.stringify(ev)}\n\n`);
+          }
+        };
+
+        try {
+          await runAgentChatStream(config, body, writeEvent, ac.signal);
+        } catch (err: any) {
+          writeEvent({ type: 'error', message: err?.message || String(err) });
+        } finally {
+          if (!res.writableEnded) res.end();
+        }
+        return;
+      }
+
+      // POST /api/distill
+      if (req.method === 'POST' && url.pathname === '/api/distill') {
+        const body = await readJsonBody<DistillNoteRequest>(req);
+        const config = await loadConfig();
+        const draft = await distillConversationToNote(config, body);
+        sendJson(res, 200, { ok: true, draft });
+        return;
+      }
+
+      // POST /api/html/save
+      if (req.method === 'POST' && url.pathname === '/api/html/save') {
+        const body = await readJsonBody<SaveNoteToHtmlRequest>(req);
+        const config = await loadConfig();
+        const theme = body.theme || body.note.theme || config.defaultTheme || 'amber';
+        const result = await saveStickyNoteToHtmlFile({
+          filePath: body.filePath,
+          note: { ...body.note, theme },
+          mode: body.mode || 'insert',
+          theme,
+          createBackup: config.createBackupOnWrite
+        });
+
+        sendJson(res, 200, {
+          ok: true,
+          savedPath: result.savedPath,
+          backupPath: result.backupPath,
+          renderedInlineHtml: renderInlineAnchorHtml(body.note.anchor.exact, body.note),
+          renderedCardHtml: renderStickyNoteCardHtml({ ...body.note, theme }, theme)
+        });
+        return;
+      }
+
+      // POST /api/ide/open (click source badge -> jump straight to file:line in local IDE)
+      if (req.method === 'POST' && url.pathname === '/api/ide/open') {
+        const body = await readJsonBody<{ repoAlias?: string; source: string }>(req);
+        const config = await loadConfig();
+        const ws =
+          config.workspaces.find((w) => w.alias === body.repoAlias) || config.workspaces[0];
+        if (!ws) {
+          sendJson(res, 404, { ok: false, error: '尚未配置关联的本地代码仓库别名' });
+          return;
+        }
+        const match = body.source.trim().match(/^([^\s:·]+)(?::(\d+))?/);
+        if (!match) {
+          sendJson(res, 400, { ok: false, error: `无法从徽章解析文件路径: ${body.source}` });
+          return;
+        }
+        const relFile = match[1];
+        const line = match[2] ? Number(match[2]) : 1;
+        const absTarget = path.resolve(ws.path, relFile);
+        if (!absTarget.startsWith(path.resolve(ws.path))) {
+          sendJson(res, 403, { ok: false, error: '路径越界拦截' });
+          return;
+        }
+        await fs.access(absTarget);
+
+        const scheme = ws.ideScheme || 'vscode';
+        const bin =
+          scheme === 'cursor'
+            ? 'cursor'
+            : scheme === 'idea'
+              ? 'idea'
+              : scheme === 'antigravity'
+                ? 'agy'
+                : 'code';
+        const args =
+          scheme === 'idea'
+            ? ['--line', String(line), absTarget]
+            : ['-g', `${absTarget}:${line}`];
+
+        const child = spawn(bin, args, { detached: true, stdio: 'ignore' });
+        child.unref();
+        sendJson(res, 200, { ok: true, opened: `${absTarget}:${line}`, ide: bin });
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: `Unknown route: ${req.method} ${url.pathname}` });
+    } catch (err: any) {
+      sendJson(res, 500, { ok: false, error: err?.message || String(err) });
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(requestedPort, host, () => resolve());
+  });
+
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : requestedPort;
+
+  return {
+    server,
+    host,
+    port: actualPort,
+    token,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      })
+  };
+}

@@ -1,0 +1,82 @@
+# 📌 PinAgent（中文文档）
+
+**中文** | [English](./README.md)
+
+**把本地终端 CLI Agent（`agy`、`Claude Code`、`OpenCode`、`Gemini CLI`、`Codex`）基于真实代码仓考证出的结论，像图钉便签一样直接钉在任意本地 HTML 段落上——生成 100% 自包含、丢到任意云盘都能独立交互的单文件 HTML 知识笔记。**
+
+---
+
+## 💡 解决什么痛点？
+
+在阅读本地 `.html` 技术长文、自建知识库、离线文档或论文网页时：
+1. **切终端链路太碎**：每次遇到疑问都要切到终端 → 手动敲 `proxy_on` → `cd` 到对应代码仓库 → 启动 `agy` 或 `cc` → 复制粘贴原文段落去问；
+2. **多 CLI 代理需求冲突**：例如 `agy` 需要开代理，而走内网网关的 `cc` / `opencode` 开了代理反而报错，或者换台电脑/网络又不需要代理；
+3. **问答结论无法沉淀回原文**：终端里问完就散了，没法在 HTML 对应句子后形成**原地展开便签**，也没法几天后点开便签**恢复当时的 CLI 会话继续追问**；
+4. **普通网页批注插件无法跨云盘便携**：市面上高亮插件把数据存在浏览器缓存或云端，把 `.html` 存到 iCloud / 飞书 / 百度网盘 / 手机打开时，批注全没了。
+
+---
+
+## ✨ 核心特性
+
+1. **Chrome 本地 HTML 划词即问（Shadow DOM 页边抽屉）**
+   - 在任意 `file:///.../*.html` 页面选中文字，点击悬浮胶囊 `📌 问本地 Agent`，右侧直接展开样式完全隔离的对话抽屉，实时流式展示 Agent 的源码检索工具调用与回答。
+2. **兼容任意主流终端 CLI Agent**
+   - 开箱内置 **`Antigravity (agy)`**、**`Claude Code (claude / cc)`**、**`OpenCode (opencode)`**、**`Gemini CLI (gemini)`**、**`OpenAI Codex (codex)`** 适配器，并支持在设置页添加任意自定义 CLI 命令模板。
+3. **可视化按需 Proxy 中心（Per-CLI 进程级隔离 + 跨电脑自适应）**
+   - 无需改 `.zshrc`，所有人在插件 **⚙️ 设置页**即可直接配置标准 `HTTP / SOCKS5` 代理 URL（跨 Mac / Win / Linux 通用）或 Shell 前置钩子（如 `proxy_on`，自动做存在性防呆检测，换到没配该函数的电脑自动跳过不报错）。
+   - **每个 CLI 独立策略**：可给 `agy` 设 `智能按需 (Auto)`（毫秒级探测本地代理端口：代理软件开着才挂载，没开自动降级直连），同时给 `claude / opencode` 设 `纯净直连 (Off)`（显式剥离所有代理环境变量防污染），侧边栏顶部也可随时一键临时切换。
+   - 自动注入 `NO_PROXY=localhost,127.0.0.1,...`，绝不误伤本地 Language Server 或内网地址。
+4. **四维双向关联（正文 ↔ 便签 ↔ CLI 历史会话 ↔ 本地 IDE 源码）**
+   - **正文 ↔ 便签**：行内高亮 `<mark>` + `📌 短标题 ▾` 胶囊触发器 + 原地展开卡片 + 右下角自动生成 `🗂️ 本页便签目录`（一键展开全部 / 点击跳转闪烁定位）。
+   - **跨天无缝续聊（`--resume`）**：每张便签记录 `data-agent` 与 `data-session-id`；几天后复习点便签右上角的 **`💬 追问`**，直接恢复原 CLI 会话带着上次查过的源码上下文接着问，并原地更新该便签！
+   - **源码徽章直跳 IDE**：点击便签上的 `GatewayDrainLifecycle.java:405` 徽章，一键唤起 IntelliJ IDEA / VS Code / Cursor / Antigravity 跳到对应行。
+5. **无损外科手术式写回 & 100% 云盘便携 & 零隐私泄漏**
+   - **外科手术式增量补丁**：通过可见文本偏移投影 + W3C `TextQuoteSelector` 前后缀匹配，只修改锚点句子与插入便签节点，**绝不重排或破坏你手写 HTML 的原有格式与脚本**（写盘前自动在 `.pin-backup/` 留备份）。
+   - **~4KB 零依赖自包含运行时**：首次写入便签时自动注入一段约 4KB 的原生 CSS+JS。把生成的 `.html` 丢到任意云盘、发给别人或在 iPad 上打开（无需安装本插件），所有便签展开收起、目录跳转、三套主题皮肤（`Amber 暖黄仿真胶带` / `Clean 现代亮暗自适应` / `Margin 学术紫边`）100% 原生可用；而 `💬 追问` 等扩展专属按钮在无插件环境下自动隐身！
+   - **隐私安全隔离**：代理账密与本机绝对路径（`/Users/xxx/...`）仅保存在本机 `~/.pin-agent/config.json` (`0600`)；HTML 内只记录仓库逻辑别名（如 `data-repo="summary-agent-chat"`），公开分享 0 隐私泄漏。
+   - **默认代码仓只读安全锁**：阅读考证默认启用各 CLI 的只读模式（`plan` / `read-only`），防止问答时误改业务源码。
+
+---
+
+## 🚀 快速上手
+
+### 第一步：安装构建并启动本地守护桥 (Local Bridge)
+
+```bash
+git clone https://github.com/little-carrrot-errr/pin-agent.git
+cd pin-agent
+pnpm install
+pnpm build
+
+# 自检本机已安装的 CLI Agent 与代理端口状态
+node packages/bridge/dist/cli.js doctor
+
+# 启动本地守护桥 (仅监听 127.0.0.1:17321)
+pnpm start:bridge
+```
+
+### 第二步：在 Chrome 加载插件
+
+1. 打开 Chrome 地址栏输入 `chrome://extensions`，开启右上角 **「开发者模式」**；
+2. 点击 **「加载已解压的扩展程序」**，选择本仓库下的 `packages/extension/dist` 目录；
+3. 点击 PinAgent 卡片的 **「详情」**，打开 **「允许访问文件网址 (Allow access to file URLs)」** 开关（Chrome 访问本地 `file://` HTML 必需）。
+
+### 第三步：可视化配置代理与本地代码仓库
+
+1. 点击浏览器工具栏 **📌 PinAgent** 图标 → **「⚙️ 代理、CLI Agent 与仓库设置」**；
+2. 按需配置全局代理 URL（或 `proxy_on` 钩子），点 **「⚡ 测试代理端口连通性」** 验证，并为各 CLI 选择独立代理策略；
+3. 在「本地代码仓库隐私别名映射」中添加你要关联考证的本地源码目录；
+4. 用 Chrome 打开 `examples/demo-knowledge-page.html`（或你自己的任意本地 `.html` 知识页），划词选中任意句子即可开聊并钉入便签！
+
+### 第四步（可选）：一键安装跨 CLI 通用 Skill
+
+```bash
+bash scripts/install-skill.sh
+```
+将 `html-sticky-note` Skill 自动软链到 `~/.agents/skills/` 与 `~/.claude/skills/`，让你在终端直接使用 `agy` 或 `claude` 时也能按同一套自包含便签规范往 HTML 里种便签。
+
+---
+
+## 📄 开源协议
+
+[MIT License](./LICENSE)
