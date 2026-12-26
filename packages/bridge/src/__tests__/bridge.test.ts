@@ -276,6 +276,49 @@ describe('Surgical HTML patcher & self-contained runtime injection', () => {
     expect(deleted).not.toContain('class="pa-highlight"');
     expect(deleted).toContain('<code>pom.xml</code> 主动排除 Kubernetes Client');
   });
+
+  it('pins and deletes a sticky note targeting an inline <svg> diagram node without corrupting SVG XML', () => {
+    const svgHtml = `<!DOCTYPE html>
+<html>
+<head><title>Diagram Test</title></head>
+<body>
+  <div class="diagram-box">
+    <div class="diagram-toolbar"><span class="diagram-badge">图 2 · RFC 6455 WebSocket 帧头</span></div>
+    <div class="diagram-scroll">
+      <svg class="arch-svg" viewBox="0 0 1100 410">
+        <rect x="16" y="244" width="235" height="44" rx="7"/>
+        <text x="28" y="263">C · permessage-deflate 堆外泄漏</text>
+        <text x="28" y="279">8KB 高压缩比帧 + C 堆上下文</text>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>`;
+
+    const svgNote: StickyNotePayload = {
+      ...sampleNote,
+      id: 'note-svg-1',
+      badgeTitle: 'deflate 堆外泄漏原理',
+      anchor: {
+        exact: 'C · permessage-deflate 堆外泄漏',
+        prefix: '',
+        suffix: ''
+      }
+    };
+
+    const patched = applyNotePatchToHtmlString(svgHtml, svgNote, 'insert', 'amber');
+    // <svg> internals must NOT contain invalid HTML <mark> or <button>
+    const svgBlock = patched.slice(patched.indexOf('<svg'), patched.indexOf('</svg>') + 6);
+    expect(svgBlock).not.toContain('<mark');
+    expect(svgBlock).not.toContain('<button');
+    // Sticky note and trigger button are placed cleanly outside </svg> inside .diagram-box
+    expect(patched).toContain('class="pa-diagram-pins"');
+    expect(patched).toContain('id="note-svg-1"');
+
+    const cleaned = applyNotePatchToHtmlString(patched, svgNote, 'delete');
+    expect(cleaned).not.toContain('id="note-svg-1"');
+    expect(cleaned).not.toContain('pa-diagram-pins');
+  });
 });
 
 describe('Bridge server security guardrails', () => {

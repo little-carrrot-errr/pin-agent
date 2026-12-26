@@ -295,6 +295,34 @@ function normalizeBalancedInlineBounds(
 }
 
 /**
+ * Detects if `[rawStart, rawEnd]` falls inside an inline `<svg>...</svg>` element.
+ * Injecting HTML `<mark>`, `<button>`, or `<div>` inside `<svg>` breaks SVG rendering,
+ * so we return the `<svg>`'s closing offset (and any immediate `.diagram-scroll` wrapper close)
+ * to place the `📌` badge and `.pa-sticky-note` card cleanly right beneath the SVG diagram!
+ */
+function findEnclosingSvgSafeAfterOffset(rawHtml: string, rawStart: number): number | null {
+  const before = rawHtml.slice(0, rawStart);
+  const lastSvgOpen = before.lastIndexOf('<svg');
+  if (lastSvgOpen < 0) return null;
+  const lastSvgClose = before.lastIndexOf('</svg>');
+  if (lastSvgClose > lastSvgOpen) return null;
+
+  const svgEnd = findBalancedElementEnd(rawHtml, lastSvgOpen, 'svg');
+  if (svgEnd < rawStart) return null;
+
+  // If `<svg>` is wrapped in a tight scroll wrapper `<div class="diagram-scroll"><svg>...</svg></div>`, step outside it
+  const afterSvg = rawHtml.slice(svgEnd, svgEnd + 64);
+  const closeScrollDiv = afterSvg.match(/^\s*<\/div>/i);
+  if (closeScrollDiv) {
+    const beforeSvg = rawHtml.slice(Math.max(0, lastSvgOpen - 120), lastSvgOpen);
+    if (/diagram-scroll|svg-wrap/i.test(beforeSvg)) {
+      return svgEnd + closeScrollDiv[0].length;
+    }
+  }
+  return svgEnd;
+}
+
+/**
  * Finds the cleanest HTML5-valid insertion point for `<div class="sticky-note pa-sticky-note">`:
  * - Inside `<li>...</li>`, `<td>...</td>`, `<blockquote>...</blockquote>`, or `<div class="qa-layer">...</div>`: right before closing tag
  * - Inside `<p>...</p>` or `<h1>..<h6>`: right AFTER `</p>` or `</hN>` (since `<div>` inside `<p>` is invalid HTML5!)
@@ -413,6 +441,28 @@ export function applyNotePatchToHtmlString(
     throw new Error(`无法在原 HTML 文件中唯一定位选中文本：「${note.anchor.exact.slice(0, 40)}」`);
   }
 
+  const cardHtml = renderStickyNoteCardHtml(note, defaultTheme);
+  const svgAfterOffset = findEnclosingSvgSafeAfterOffset(rawHtml, match.rawStart);
+
+  if (svgAfterOffset !== null) {
+    // Target is inside an <svg> diagram: keep <svg> 100% intact and mount 📌 button + sticky card right below it!
+    const btnOnly = renderInlineAnchorHtml('', note).replace(/^<mark[^>]*><\/mark>/, '');
+    const diagramPinBar = `\n          <div class="pa-diagram-pins" style="margin-top:8px;">${btnOnly}</div>`;
+    const indentedCard =
+      '\n' +
+      cardHtml
+        .split('\n')
+        .map((line) => '          ' + line)
+        .join('\n') +
+      '\n';
+    const withSvgNote =
+      rawHtml.slice(0, svgAfterOffset) +
+      diagramPinBar +
+      indentedCard +
+      rawHtml.slice(svgAfterOffset);
+    return ensureSelfContainedRuntimeInjected(withSvgNote);
+  }
+
   const { safeStart, safeEnd } = normalizeBalancedInlineBounds(
     rawHtml,
     match.rawStart,
@@ -421,7 +471,6 @@ export function applyNotePatchToHtmlString(
   const targetSlice = rawHtml.slice(safeStart, safeEnd);
   const canWrapHighlight = hasBalancedTags(targetSlice);
 
-  const cardHtml = renderStickyNoteCardHtml(note, defaultTheme);
   let withInlineRef: string;
   let afterInlineOffset: number;
 
@@ -466,6 +515,7 @@ export function removeNoteFromHtmlString(rawHtml: string, noteId: string): strin
     'gi'
   );
   updated = updated.replace(btnRe, '');
+  updated = updated.replace(/<div\s+class=["']pa-diagram-pins["'][^>]*>\s*<\/div>\s*/gi, '');
   const markRe = new RegExp(
     `<mark\\b[^>]*\\bclass=["'][^"']*pa-highlight[^"']*["'][^>]*\\bdata-note=["']${escapedId}["'][^>]*>([\\s\\S]*?)<\\/mark>`,
     'gi'

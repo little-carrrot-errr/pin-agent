@@ -6,13 +6,21 @@ import {
 } from '@pin-agent/html-runtime';
 import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
 
-/**
- * Orca-inspired In-Page Bridge (Reload-Safe):
- * - Uses an `AbortController` lifecycle tied to the current `chrome.runtime.id` session.
- * - Whenever the extension is reloaded in `chrome://extensions`, the old content script
- *   detects `!chrome.runtime?.id`, cleanly aborts all old DOM listeners without throwing
- *   `Extension context invalidated`, and allows the freshly auto-injected `content.js` to take over!
- */
+interface PickCandidate {
+  /** Element used to draw the visual highlight frame */
+  element: Element;
+  /** Readable text extracted from the picked node (works for flat SVG <rect>+<text> boxes too!) */
+  extractedText: string;
+  /** Surrounding container context (e.g. full diagram text when a single SVG box is picked) */
+  surroundingText: string;
+  /** Anchor exact phrase that exists verbatim in the HTML/SVG source for surgical disk patching */
+  anchorExact: string;
+  /** Tag badge shown on the purple highlight frame */
+  tagLabel: string;
+  /** Enclosing HTML host block (never inside <svg>) for live DOM sticky-note mounting */
+  htmlMountTarget: Element;
+}
+
 (function initPinAgentContentScript() {
   if (document.contentType && !document.contentType.includes('html')) return;
 
@@ -25,7 +33,6 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
   })();
   if (!currentExtSessionKey) return;
 
-  // Tear down any previous content-script instance on this page before mounting fresh listeners
   if (typeof (window as any).__PIN_AGENT_TEARDOWN__ === 'function') {
     try {
       (window as any).__PIN_AGENT_TEARDOWN__();
@@ -56,9 +63,13 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
   }
 
   let pendingRange: Range | null = null;
+  let pendingHtmlMountTarget: Element | null = null;
   let pendingContextPayload: any = null;
+
   let pickerActive = false;
-  let hoveredBlock: HTMLElement | null = null;
+  let candidateStack: PickCandidate[] = [];
+  let candidateIndex = 0;
+  let lastPointerTarget: Element | null = null;
 
   const host = document.createElement('div');
   host.id = 'pin-agent-ext-host';
@@ -137,22 +148,26 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
         z-index: 2147483638;
         pointer-events: none;
         display: none;
-        border: 1.5px solid #6366f1;
-        background: rgba(99, 102, 241, 0.06);
+        border: 2px solid #6366f1;
+        background: rgba(99, 102, 241, 0.08);
         border-radius: 6px;
-        transition: all 0.07s ease-out;
+        transition: all 0.05s ease-out;
       }
       .picker-tag {
         position: absolute;
-        top: -21px;
-        left: -1px;
+        top: -22px;
+        left: -2px;
         background: #6366f1;
         color: #ffffff;
         font-size: 10.5px;
         font-weight: 600;
-        padding: 1px 6px;
+        padding: 2px 7px;
         border-radius: 4px 4px 4px 0;
         white-space: nowrap;
+        max-width: 340px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        box-shadow: 0 2px 6px rgba(99, 102, 241, 0.35);
       }
       .picker-hud {
         position: fixed;
@@ -173,12 +188,19 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
         font-weight: 500;
         box-shadow: 0 12px 30px rgba(0, 0, 0, 0.25);
       }
+      .picker-hud kbd {
+        background: rgba(255, 255, 255, 0.14);
+        border-radius: 4px;
+        padding: 1px 5px;
+        font-size: 10.5px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
       .picker-hud button {
-        background: rgba(255, 255, 255, 0.12);
+        background: rgba(255, 255, 255, 0.14);
         color: #fafafa;
         border: none;
         border-radius: 999px;
-        padding: 2px 8px;
+        padding: 2px 9px;
         font-size: 11px;
         cursor: pointer;
       }
@@ -206,9 +228,9 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
       </svg>
       <span>发送至侧栏考证</span>
     </button>
-    <div id="pickerFrame" class="picker-frame"><span id="pickerTag" class="picker-tag">点击拾取段落</span></div>
+    <div id="pickerFrame" class="picker-frame"><span id="pickerTag" class="picker-tag">点击拾取</span></div>
     <div id="pickerHud" class="picker-hud">
-      <span>点选页面任意段落或代码块加入对话 (ESC 退出)</span>
+      <span>单击拾取任意节点/图表 · 按 <kbd>↑</kbd> <kbd>↓</kbd> 扩大/缩小层级 · <kbd>ESC</kbd> 退出</span>
       <button id="btnCancelPicker" type="button">取消</button>
     </div>
     <div id="toast" class="toast"></div>
@@ -229,12 +251,291 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
     }, 2500);
   }
 
+  /**
+   * Extracts clean space-separated readable text from any HTML or SVG container
+   * (so adjacent `<text>FIN (1b)</text><text>0=分片</text>` nodes don't glue together without spaces!).
+   */
+  function extractCleanNodeText(root: Element): string {
+    if (root instanceof SVGElement || root.querySelector('svg')) {
+      const pieces: string[] = [];
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let n: Node | null;
+      while ((n = walker.nextNode())) {
+        const parentTag = n.parentElement?.tagName.toLowerCase();
+        if (parentTag === 'style' || parentTag === 'script' || parentTag === 'defs') continue;
+        const val = (n.nodeValue || '').replace(/\s+/g, ' ').trim();
+        if (val) pieces.push(val);
+      }
+      return pieces.join(' ');
+    }
+    return (root.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  /**
+   * Builds an ordered hierarchy of pickable candidates from innermost node under `(clientX, clientY)`
+   * up to enclosing semantic cards/diagrams — supporting flat SVG `<rect>`+`<text>` boxes, `<g>` groups,
+   * `<svg>` diagrams, `.diagram-box`, `<figure>`, `<tr>`, `<table>`, `<li>`, `<p>`, `<pre>`, and generic cards!
+   */
+  function buildPickCandidateStack(
+    rawTarget: Element,
+    clientX: number,
+    clientY: number
+  ): PickCandidate[] {
+    if (rawTarget.closest('#pin-agent-dock, .pa-sticky-note, .sticky-note, .sidebar')) {
+      return [];
+    }
+
+    const stack: PickCandidate[] = [];
+    const pushedElements = new Set<Element>();
+
+    const pushCandidate = (c: PickCandidate) => {
+      if (pushedElements.has(c.element)) return;
+      pushedElements.add(c.element);
+      stack.push(c);
+    };
+
+    // 1. Check if pointer is inside an inline `<svg>` diagram!
+    const svgRoot = rawTarget.closest('svg');
+    if (svgRoot) {
+      const svgBox = svgRoot.getBoundingClientRect();
+      const diagramHost =
+        svgRoot.closest('.diagram-box, figure, .card, li, section, article, div') ||
+        svgRoot.parentElement ||
+        document.body;
+      const fullDiagramText = extractCleanNodeText(diagramHost).slice(0, 1200);
+      const allSvgTexts = Array.from(svgRoot.querySelectorAll('text'));
+
+      // 1a. Check for smallest visual `<rect>` inside `<svg>` containing `(clientX, clientY)` (handles flat SVG diagrams like 图 2!)
+      const rects = Array.from(svgRoot.querySelectorAll('rect'));
+      let bestRect: SVGRectElement | null = null;
+      let bestArea = Infinity;
+
+      for (const rEl of rects) {
+        const rb = rEl.getBoundingClientRect();
+        if (rb.width < 36 || rb.height < 16) continue;
+        // Skip full-canvas background rectangles (>85% of total SVG area)
+        if (rb.width * rb.height > svgBox.width * svgBox.height * 0.82) continue;
+        if (
+          clientX >= rb.left - 2 &&
+          clientX <= rb.right + 2 &&
+          clientY >= rb.top - 2 &&
+          clientY <= rb.bottom + 2
+        ) {
+          const area = rb.width * rb.height;
+          if (area < bestArea) {
+            bestArea = area;
+            bestRect = rEl;
+          }
+        }
+      }
+
+      if (bestRect) {
+        const rb = bestRect.getBoundingClientRect();
+        const insideTexts = allSvgTexts
+          .filter((tEl) => {
+            const tb = tEl.getBoundingClientRect();
+            const cx = tb.left + tb.width / 2;
+            const cy = tb.top + tb.height / 2;
+            return cx >= rb.left - 4 && cx <= rb.right + 4 && cy >= rb.top - 4 && cy <= rb.bottom + 4;
+          })
+          .map((tEl) => (tEl.textContent || '').replace(/\s+/g, ' ').trim())
+          .filter(Boolean);
+
+        if (insideTexts.length > 0) {
+          const joined = insideTexts.join(' — ');
+          pushCandidate({
+            element: bestRect,
+            extractedText: joined,
+            surroundingText: fullDiagramText,
+            anchorExact: insideTexts[0],
+            tagLabel: `SVG 节点 · ${insideTexts[0].slice(0, 22)}`,
+            htmlMountTarget: diagramHost
+          });
+        }
+      }
+
+      // 1b. If hovering directly over an SVG `<text>` outside a small box (e.g. section heading inside SVG)
+      const directTextEl = rawTarget.closest('text');
+      if (directTextEl && !bestRect) {
+        const txt = (directTextEl.textContent || '').replace(/\s+/g, ' ').trim();
+        if (txt) {
+          pushCandidate({
+            element: directTextEl,
+            extractedText: txt,
+            surroundingText: fullDiagramText,
+            anchorExact: txt,
+            tagLabel: `SVG 文本 · ${txt.slice(0, 22)}`,
+            htmlMountTarget: diagramHost
+          });
+        }
+      }
+
+      // 1c. Meaningful `<g>` group inside `<svg>` (for grouped SVG diagrams like Mermaid / Excalidraw / PlantUML)
+      let gCursor = rawTarget.closest('g');
+      while (gCursor && svgRoot.contains(gCursor)) {
+        const gb = gCursor.getBoundingClientRect();
+        if (
+          gb.width >= 48 &&
+          gb.height >= 18 &&
+          gb.width * gb.height < svgBox.width * svgBox.height * 0.85
+        ) {
+          const gTexts = Array.from(gCursor.querySelectorAll('text'))
+            .map((t) => (t.textContent || '').replace(/\s+/g, ' ').trim())
+            .filter(Boolean);
+          if (gTexts.length > 0) {
+            pushCandidate({
+              element: gCursor,
+              extractedText: gTexts.join(' · '),
+              surroundingText: fullDiagramText,
+              anchorExact: gTexts[0],
+              tagLabel: `SVG 分组 · ${gTexts[0].slice(0, 22)}`,
+              htmlMountTarget: diagramHost
+            });
+            break;
+          }
+        }
+        gCursor = gCursor.parentElement?.closest('g') || null;
+      }
+
+      // 1d. Whole `<svg>` / `.diagram-box` / `<figure>` diagram card!
+      const wholeTarget = svgRoot.closest('.diagram-box, figure') || svgRoot;
+      const badgeEl = wholeTarget.querySelector('.diagram-badge, figcaption');
+      const anchorPhrase =
+        (badgeEl?.textContent || '').replace(/\s+/g, ' ').trim() ||
+        (allSvgTexts[0]?.textContent || '').replace(/\s+/g, ' ').trim() ||
+        fullDiagramText.slice(0, 80);
+
+      pushCandidate({
+        element: wholeTarget,
+        extractedText: fullDiagramText,
+        surroundingText: fullDiagramText,
+        anchorExact: anchorPhrase,
+        tagLabel: `整张图表 · ${anchorPhrase.slice(0, 24)}`,
+        htmlMountTarget: wholeTarget === svgRoot ? diagramHost : wholeTarget
+      });
+    }
+
+    // 2. Walk up normal HTML semantic & visual blocks from `rawTarget`
+    const skipTags = new Set([
+      'html',
+      'body',
+      'main',
+      'nav',
+      'aside',
+      'header',
+      'script',
+      'style',
+      'span',
+      'code',
+      'strong',
+      'em',
+      'b',
+      'i',
+      'a',
+      'mark',
+      'br',
+      'wbr'
+    ]);
+    const semanticUnitTags = new Set([
+      'p',
+      'li',
+      'pre',
+      'blockquote',
+      'tr',
+      'table',
+      'figure',
+      'details',
+      'summary',
+      'h1',
+      'h2',
+      'h3',
+      'h4'
+    ]);
+
+    let el: Element | null = svgRoot
+      ? (svgRoot.closest('.diagram-box, figure') || svgRoot).parentElement
+      : rawTarget;
+
+    while (el && el !== document.body && el !== document.documentElement) {
+      if (!(el instanceof SVGElement)) {
+        const tag = el.tagName.toLowerCase();
+        const cls = typeof el.className === 'string' ? el.className : '';
+        if (/\b(layout|main|sidebar)\b/.test(cls)) break;
+
+        if (!skipTags.has(tag) || /\b(diagram-badge|pillar-title|card-title|sec-head)\b/.test(cls)) {
+          const r = el.getBoundingClientRect();
+          const isSemantic =
+            semanticUnitTags.has(tag) ||
+            /\b(diagram-box|qa-layer|qa-item|pillar-best|pillar-actual|pillar-compare|pillar-bagu|card|table-wrap)\b/.test(
+              cls
+            );
+
+          // Also accept generic `div` / `section` / `article` on arbitrary third-party HTML pages if reasonably sized!
+          const isReasonableGenericBox =
+            (tag === 'div' || tag === 'section' || tag === 'article' || tag === 'td') &&
+            r.width >= 100 &&
+            r.height >= 24 &&
+            r.height <= window.innerHeight * 0.9;
+
+          if ((isSemantic || isReasonableGenericBox) && r.width >= 60 && r.height >= 18) {
+            const text = extractCleanNodeText(el);
+            if (text.length >= 2) {
+              const firstTextLine =
+                (
+                  el.querySelector('.diagram-badge, .pillar-title, summary, h1, h2, h3, h4')?.textContent ||
+                  text
+                )
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                  .slice(0, 120);
+              const shortTag = cls
+                ? `<${tag}.${cls.trim().split(/\s+/)[0]}>`
+                : `<${tag}>`;
+              pushCandidate({
+                element: el,
+                extractedText: text.slice(0, 1200),
+                surroundingText: text.slice(0, 1400),
+                anchorExact: text.slice(0, 260),
+                tagLabel: `${shortTag} ${firstTextLine.slice(0, 20)}`,
+                htmlMountTarget: el
+              });
+            }
+          }
+        }
+      }
+      el = el.parentElement;
+    }
+
+    return stack;
+  }
+
+  function renderCurrentPickFrame(): void {
+    const active = candidateStack[candidateIndex];
+    if (!active) {
+      pickerFrame.style.display = 'none';
+      return;
+    }
+    const r = active.element.getBoundingClientRect();
+    pickerFrame.style.top = `${r.top - 3}px`;
+    pickerFrame.style.left = `${r.left - 4}px`;
+    pickerFrame.style.width = `${r.width + 8}px`;
+    pickerFrame.style.height = `${r.height + 6}px`;
+    const levelHint =
+      candidateStack.length > 1
+        ? ` (${candidateIndex + 1}/${candidateStack.length} ↑扩大)`
+        : '';
+    pickerTag.textContent = `${active.tagLabel}${levelHint}`;
+    pickerFrame.style.display = 'block';
+  }
+
   function setPickerMode(enabled: boolean): void {
     pickerActive = enabled;
     pickerHud.style.display = enabled ? 'inline-flex' : 'none';
     if (!enabled) {
       pickerFrame.style.display = 'none';
-      hoveredBlock = null;
+      candidateStack = [];
+      candidateIndex = 0;
+      lastPointerTarget = null;
       document.body.style.cursor = '';
     } else {
       selPopover.style.display = 'none';
@@ -247,12 +548,23 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
   document.addEventListener(
     'keydown',
     (e) => {
-      if (!isContextValid()) return;
-      if (pickerActive && e.key === 'Escape') {
+      if (!isContextValid() || !pickerActive) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
         setPickerMode(false);
+        return;
+      }
+      if (e.key === 'ArrowUp' && candidateStack.length > 1) {
+        e.preventDefault();
+        candidateIndex = Math.min(candidateStack.length - 1, candidateIndex + 1);
+        renderCurrentPickFrame();
+      } else if (e.key === 'ArrowDown' && candidateStack.length > 1) {
+        e.preventDefault();
+        candidateIndex = Math.max(0, candidateIndex - 1);
+        renderCurrentPickFrame();
       }
     },
-    { signal }
+    { capture: true, signal }
   );
 
   document.addEventListener(
@@ -261,24 +573,13 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
       if (!pickerActive) return;
       if (!isContextValid()) return;
       if (e.composedPath().includes(host)) return;
-      const target = e.target as HTMLElement | null;
+      const target = e.target as Element | null;
       if (!target) return;
-      const candidate = target.closest(
-        'li, p, pre, table, blockquote, .qa-layer, .pillar-best, .pillar-bagu, details, h2, h3'
-      ) as HTMLElement | null;
-      if (!candidate || candidate.closest('#pin-agent-dock, .pa-sticky-note, .sticky-note')) {
-        pickerFrame.style.display = 'none';
-        hoveredBlock = null;
-        return;
-      }
-      hoveredBlock = candidate;
-      const r = candidate.getBoundingClientRect();
-      pickerFrame.style.top = `${r.top - 3}px`;
-      pickerFrame.style.left = `${r.left - 4}px`;
-      pickerFrame.style.width = `${r.width + 8}px`;
-      pickerFrame.style.height = `${r.height + 6}px`;
-      pickerTag.textContent = `<${candidate.tagName.toLowerCase()}> 点击拾取`;
-      pickerFrame.style.display = 'block';
+
+      lastPointerTarget = target;
+      candidateStack = buildPickCandidateStack(target, e.clientX, e.clientY);
+      candidateIndex = 0;
+      renderCurrentPickFrame();
     },
     { capture: true, signal }
   );
@@ -292,37 +593,49 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
       e.preventDefault();
       e.stopPropagation();
 
-      if (hoveredBlock) {
-        const rawText = (hoveredBlock.textContent || '').replace(/\s+/g, ' ').trim();
-        if (rawText) {
+      if (candidateStack.length === 0 && lastPointerTarget) {
+        candidateStack = buildPickCandidateStack(lastPointerTarget, e.clientX, e.clientY);
+      }
+      const chosen = candidateStack[candidateIndex];
+      if (chosen) {
+        pendingHtmlMountTarget = chosen.htmlMountTarget;
+        if (!(chosen.element instanceof SVGElement) && !chosen.element.querySelector('svg')) {
           const range = document.createRange();
-          range.selectNodeContents(hoveredBlock);
+          range.selectNodeContents(chosen.element);
           pendingRange = range;
-          const exact = rawText.slice(0, 600);
-          pendingContextPayload = {
-            fileUrl: location.href,
-            pageTitle: document.title,
-            sectionHeading: findNearestHeading(hoveredBlock),
-            surroundingText: rawText.slice(0, 900),
-            anchor: {
-              exact,
-              prefix: '',
-              suffix: '',
-              blockHint: hoveredBlock.tagName.toLowerCase()
-            } satisfies TextQuoteAnchor
-          };
-          void safeRuntimeSend({
-            type: 'ext:syncSelectionPassive',
-            context: pendingContextPayload
-          });
-          showToast('已拾取段落至右侧边栏');
+        } else {
+          pendingRange = null; // Use `pendingHtmlMountTarget` for safe non-SVG live DOM mounting
         }
+
+        pendingContextPayload = {
+          fileUrl: location.href,
+          pageTitle: document.title,
+          sectionHeading: findNearestHeading(chosen.htmlMountTarget),
+          surroundingText: chosen.surroundingText,
+          anchor: {
+            exact: chosen.anchorExact,
+            prefix: '',
+            suffix: '',
+            blockHint: chosen.element.tagName.toLowerCase()
+          } satisfies TextQuoteAnchor
+        };
+        // Note: pass full `chosen.extractedText` in `surroundingText` while keeping `anchor.exact` crisp for disk location!
+        if (chosen.extractedText && chosen.extractedText !== chosen.anchorExact) {
+          pendingContextPayload.surroundingText = `【点选节点完整内容】：${chosen.extractedText}\n【所属图表/上下文】：${chosen.surroundingText}`;
+        }
+
+        void safeRuntimeSend({
+          type: 'ext:syncSelectionPassive',
+          context: pendingContextPayload
+        });
+        showToast(`已拾取 ${chosen.tagLabel} 至右侧边栏`);
       }
       setPickerMode(false);
     },
     { capture: true, signal }
   );
 
+  // --- Normal Text Selection Capture ---
   document.addEventListener(
     'mouseup',
     (e) => {
@@ -355,19 +668,27 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
         const rect = range.getBoundingClientRect();
         if (rect.width === 0 && rect.height === 0) return;
 
-        const anchor = buildTextQuoteAnchor(range, text);
+        const svgHost = containerEl.closest('svg');
         const block =
-          containerEl.closest(
-            'li, p, .qa-layer, .pillar-best, blockquote, td, section, article'
-          ) || containerEl;
+          (svgHost
+            ? svgHost.closest('.diagram-box, figure, .card, div')
+            : containerEl.closest(
+                'li, p, .qa-layer, .pillar-best, .diagram-box, blockquote, td, section, article'
+              )) || containerEl;
         const heading = findNearestHeading(block);
 
-        pendingRange = range.cloneRange();
+        pendingRange = svgHost ? null : range.cloneRange();
+        pendingHtmlMountTarget = block;
+
+        const anchor = svgHost
+          ? { exact: text, prefix: '', suffix: '', blockHint: 'svg' }
+          : buildTextQuoteAnchor(range, text);
+
         pendingContextPayload = {
           fileUrl: location.href,
           pageTitle: document.title,
           sectionHeading: heading,
-          surroundingText: (block.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 600),
+          surroundingText: extractCleanNodeText(block).slice(0, 900),
           anchor,
           followup: undefined
         };
@@ -557,21 +878,29 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
         const text = sel.toString().replace(/\s+/g, ' ').trim();
         if (text) {
           const range = sel.getRangeAt(0);
-          pendingRange = range.cloneRange();
           const containerEl =
             (range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
               ? (range.commonAncestorContainer as Element)
               : range.commonAncestorContainer.parentElement) || document.body;
+          const svgHost = containerEl.closest('svg');
           const block =
-            containerEl.closest(
-              'li, p, .qa-layer, .pillar-best, blockquote, td, section, article'
-            ) || containerEl;
+            (svgHost
+              ? svgHost.closest('.diagram-box, figure, .card, div')
+              : containerEl.closest(
+                  'li, p, .qa-layer, .pillar-best, .diagram-box, blockquote, td, section, article'
+                )) || containerEl;
+
+          pendingRange = svgHost ? null : range.cloneRange();
+          pendingHtmlMountTarget = block;
+
           pendingContextPayload = {
             fileUrl: location.href,
             pageTitle: document.title,
             sectionHeading: findNearestHeading(block),
-            surroundingText: (block.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 600),
-            anchor: buildTextQuoteAnchor(range, text)
+            surroundingText: extractCleanNodeText(block).slice(0, 900),
+            anchor: svgHost
+              ? { exact: text, prefix: '', suffix: '', blockHint: 'svg' }
+              : buildTextQuoteAnchor(range, text)
           };
           sendResponse({ ok: true, context: pendingContextPayload });
           return false;
@@ -625,7 +954,7 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
         btn.innerHTML = `📌 ${note.badgeTitle.replace(/^📌\s*/, '')} <span class="note-arrow">▾</span>`;
         btn.classList.add('is-open');
       });
-    } else if (pendingRange) {
+    } else {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'note-ref pa-note-ref is-open';
@@ -633,26 +962,42 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
       btn.setAttribute('aria-expanded', 'true');
       btn.innerHTML = `📌 ${note.badgeTitle.replace(/^📌\s*/, '')} <span class="note-arrow">▾</span>`;
 
-      try {
-        const mark = document.createElement('mark');
-        mark.className = 'pa-highlight pa-flash';
-        mark.setAttribute('data-note', note.id);
-        pendingRange.surroundContents(mark);
-        mark.insertAdjacentElement('afterend', btn);
-      } catch {
-        const endRange = pendingRange.cloneRange();
-        endRange.collapse(false);
-        endRange.insertNode(btn);
+      if (pendingRange) {
+        try {
+          const mark = document.createElement('mark');
+          mark.className = 'pa-highlight pa-flash';
+          mark.setAttribute('data-note', note.id);
+          pendingRange.surroundContents(mark);
+          mark.insertAdjacentElement('afterend', btn);
+        } catch {
+          const endRange = pendingRange.cloneRange();
+          endRange.collapse(false);
+          endRange.insertNode(btn);
+        }
+
+        const hostBlock = btn.closest('li, .qa-layer, p, blockquote, td, .diagram-box, figure');
+        if (hostBlock && hostBlock.tagName === 'P') {
+          hostBlock.insertAdjacentElement('afterend', newCardEl);
+        } else if (hostBlock) {
+          hostBlock.appendChild(newCardEl);
+        } else {
+          btn.insertAdjacentElement('afterend', newCardEl);
+        }
+      } else if (pendingHtmlMountTarget) {
+        // SVG / Diagram / Block-picked node: mount 📌 bar + sticky card cleanly at bottom of diagram box!
+        const bar = document.createElement('div');
+        bar.className = 'pa-diagram-pins';
+        bar.style.marginTop = '8px';
+        bar.appendChild(btn);
+        if (pendingHtmlMountTarget.tagName === 'P') {
+          pendingHtmlMountTarget.insertAdjacentElement('afterend', newCardEl);
+          pendingHtmlMountTarget.appendChild(bar);
+        } else {
+          pendingHtmlMountTarget.appendChild(bar);
+          pendingHtmlMountTarget.appendChild(newCardEl);
+        }
       }
 
-      const hostBlock = btn.closest('li, .qa-layer, p, blockquote, td');
-      if (hostBlock && hostBlock.tagName === 'P') {
-        hostBlock.insertAdjacentElement('afterend', newCardEl);
-      } else if (hostBlock) {
-        hostBlock.appendChild(newCardEl);
-      } else {
-        btn.insertAdjacentElement('afterend', newCardEl);
-      }
       newCardEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
 
