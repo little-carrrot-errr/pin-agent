@@ -27,10 +27,18 @@ interface TraceStep {
   detail?: string;
 }
 
+interface HtmlEditRecord {
+  filePath: string;
+  backupPath?: string;
+  undone?: boolean;
+}
+
 interface TurnItem {
   role: 'user' | 'assistant';
   questionForTurn?: string;
   retryPayload?: ChatTurnRequest;
+  htmlEdit?: HtmlEditRecord;
+  ranInReadOnly?: boolean;
   attachedExcerpt?: string;
   attachedImages?: StagedImageItem[];
   text: string;
@@ -54,6 +62,13 @@ const btnSettings = document.getElementById('btnSettings') as HTMLButtonElement;
 
 const chatView = document.getElementById('chatView') as HTMLElement;
 const logView = document.getElementById('logView') as HTMLElement;
+const logStream = document.getElementById('logStream') as HTMLDivElement;
+const fltLogAll = document.getElementById('fltLogAll') as HTMLButtonElement;
+const fltLogErr = document.getElementById('fltLogErr') as HTMLButtonElement;
+const fltLogTool = document.getElementById('fltLogTool') as HTMLButtonElement;
+const btnCopyDiag = document.getElementById('btnCopyDiag') as HTMLButtonElement;
+const btnDownloadDiag = document.getElementById('btnDownloadDiag') as HTMLButtonElement;
+const btnClearLogs = document.getElementById('btnClearLogs') as HTMLButtonElement;
 const menuPopover = document.getElementById('menuPopover') as HTMLDivElement;
 
 const composerBox = document.querySelector('.composer') as HTMLDivElement;
@@ -102,6 +117,8 @@ let selectedAgentId = 'agy';
 let proxyOverride: AgentProxyMode = 'auto';
 let selectedRepoAlias = '';
 let readOnlyMode = true;
+let hasExplicitReadOnlyPref = false;
+let logFilter: 'all' | 'err' | 'tool' = 'all';
 let sessionId: string | undefined;
 let editingNoteId: string | undefined;
 let followupTitle = '';
@@ -134,9 +151,17 @@ const SEND_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" st
 const STOP_ICON = `<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`;
 
 async function init(): Promise<void> {
-  const stored = await chrome.storage.local.get(['uiTheme', 'lastRepoAlias']);
+  const stored = await chrome.storage.local.get([
+    'uiTheme',
+    'lastRepoAlias',
+    'userReadOnlyPref'
+  ]);
   document.documentElement.dataset.theme = stored.uiTheme === 'dark' ? 'dark' : 'light';
   if (stored.lastRepoAlias) selectedRepoAlias = String(stored.lastRepoAlias);
+  if (typeof stored.userReadOnlyPref === 'boolean') {
+    readOnlyMode = stored.userReadOnlyPref;
+    hasExplicitReadOnlyPref = true;
+  }
 
   await syncActiveTab(true);
   await loadConfigFromBridge();
@@ -172,25 +197,171 @@ window.addEventListener('beforeunload', () => {
 function appendLog(cls: string, text: string): void {
   const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
   cliLogs.push({ cls, text: `[${ts}] ${text}` });
-  if (cliLogs.length > 500) cliLogs.shift();
+  if (cliLogs.length > 2000) cliLogs.shift();
   if (logView.classList.contains('active')) renderLogs();
 }
 
 function renderLogs(): void {
-  if (cliLogs.length === 0) {
-    logView.innerHTML =
-      '<div class="log-line" style="color:#71717a;">暂无 CLI 执行记录。发送提问后将在此完整流式展示底层常驻 CLI 进程的所有事件、工具参数与原始输出。</div>';
+  const filtered = cliLogs.filter((item) => {
+    if (logFilter === 'err') return item.cls === 'err' || /ERROR|⚠️|denied/i.test(item.text);
+    if (logFilter === 'tool') return item.cls === 'tool';
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    logStream.innerHTML =
+      '<div class="log-line" style="color:#71717a;">暂无匹配的 CLI 执行记录。发送提问后将在此完整流式展示底层常驻 CLI 进程的所有事件、工具参数与原始输出，支持一键复制或导出 .log 诊断包。</div>';
     return;
   }
-  logView.innerHTML = '';
-  for (const item of cliLogs) {
+  logStream.innerHTML = '';
+  for (const item of filtered) {
     const row = document.createElement('div');
     row.className = `log-line ${item.cls}`;
     row.textContent = item.text;
-    logView.appendChild(row);
+    logStream.appendChild(row);
   }
-  logView.scrollTop = logView.scrollHeight;
+  logStream.scrollTop = logStream.scrollHeight;
 }
+
+function setLogFilter(next: 'all' | 'err' | 'tool'): void {
+  logFilter = next;
+  fltLogAll.classList.toggle('active', next === 'all');
+  fltLogErr.classList.toggle('active', next === 'err');
+  fltLogTool.classList.toggle('active', next === 'tool');
+  renderLogs();
+}
+
+fltLogAll.addEventListener('click', () => setLogFilter('all'));
+fltLogErr.addEventListener('click', () => setLogFilter('err'));
+fltLogTool.addEventListener('click', () => setLogFilter('tool'));
+
+btnClearLogs.addEventListener('click', () => {
+  cliLogs = [];
+  renderLogs();
+});
+
+function sanitizePathForReport(raw: string): string {
+  return raw.replace(/\/\/([^/@:\s]+):([^/@\s]+)@/g, '//***:***@');
+}
+
+async function buildDiagnosticReportText(): Promise<string> {
+  const extVersion = chrome.runtime.getManifest?.()?.version || '0.4.2';
+  let serverDiag: any = null;
+  try {
+    const { baseUrl, headers } = await getBridgeAuthInfo();
+    const resp = await fetch(`${baseUrl}/api/diagnostics`, { method: 'GET', headers });
+    if (resp.ok) {
+      serverDiag = await resp.json();
+    }
+  } catch {
+    // Bridge may be offline — still export full client logs!
+  }
+
+  const lines: string[] = [];
+  lines.push('==========================================================');
+  lines.push(`PinAgent Diagnostic Bundle (ext=v${extVersion})`);
+  lines.push(`Generated At : ${new Date().toISOString()}`);
+  lines.push('==========================================================');
+  lines.push('');
+  lines.push('[1] Side Panel Session State');
+  lines.push(`  Bridge Online     : ${bridgeOnline}`);
+  lines.push(`  Dialog ID         : ${currentDialogId}`);
+  lines.push(`  CLI Session ID    : ${sessionId || 'none'}`);
+  lines.push(`  Selected Agent    : ${selectedAgentId}`);
+  lines.push(`  Proxy Override    : ${proxyOverride}`);
+  lines.push(`  Write Mode        : ${readOnlyMode ? 'LOCKED (只读问答)' : 'WRITABLE (可改 HTML)'}`);
+  lines.push(`  Bound Repo Alias  : ${selectedRepoAlias || 'none'}`);
+  lines.push(`  Active Page Title : ${targetPageTitle || 'none'}`);
+  lines.push(`  Active File Type  : ${targetFileUrl ? (targetFileUrl.startsWith('file://') ? `file://.../${decodeURIComponent(targetFileUrl.split('/').pop() || '')}` : targetFileUrl.slice(0, 80)) : 'none'}`);
+  lines.push(`  Active Anchor     : ${(activeAnchor?.exact || '').slice(0, 120) || 'none'}`);
+  lines.push('');
+
+  if (serverDiag?.ok) {
+    lines.push('[2] Local Bridge Server Diagnostics');
+    lines.push(`  Bridge Version    : ${serverDiag.bridgeVersion} (${serverDiag.platform}/${serverDiag.arch} ${serverDiag.nodeVersion})`);
+    lines.push(`  In-Flight Streams : ${serverDiag.inFlightStreams}`);
+    lines.push(`  Active Workers    : ${JSON.stringify(serverDiag.activePersistentSessions || [])}`);
+    lines.push(`  Proxy Config      : ${JSON.stringify(serverDiag.sanitizedConfig?.proxy || {})}`);
+    lines.push(`  Detected CLIs     : ${JSON.stringify(serverDiag.detectedAgents || [])}`);
+    if (Array.isArray(serverDiag.bridgeStderrTail) && serverDiag.bridgeStderrTail.length > 0) {
+      lines.push('  Bridge Stderr Tail:');
+      for (const l of serverDiag.bridgeStderrTail.slice(-30)) {
+        lines.push(`    ${sanitizePathForReport(l)}`);
+      }
+    }
+    lines.push('');
+  }
+
+  lines.push(`[3] Conversation Turns Summary (${turns.length} items)`);
+  turns.forEach((t, idx) => {
+    if (t.role === 'user') {
+      lines.push(
+        `  #${idx + 1} [USER] imgs=${t.attachedImages?.length || 0} quote="${(t.attachedExcerpt || '').slice(0, 50)}" text="${t.text.slice(0, 120)}"`
+      );
+    } else {
+      lines.push(
+        `  #${idx + 1} [ASSISTANT] mode=${t.ranInReadOnly ? 'readonly' : 'writable'} textChars=${t.text.length} steps=${t.steps.length} htmlEdited=${Boolean(t.htmlEdit)} err="${t.error || ''}"`
+      );
+      for (const s of t.steps) {
+        lines.push(`      - [${s.kind}] ${s.done ? 'DONE' : 'ACTIVE'}: ${s.label}${s.detail ? ` -> ${s.detail}` : ''}`);
+      }
+    }
+  });
+  lines.push('');
+
+  lines.push(`[4] Raw CLI Event & Stream Logs (${cliLogs.length} lines)`);
+  for (const item of cliLogs) {
+    lines.push(sanitizePathForReport(item.text));
+  }
+
+  return lines.join('\n');
+}
+
+async function copyDiagnosticsToClipboard(triggerBtn?: HTMLButtonElement): Promise<void> {
+  const prevText = triggerBtn?.textContent || '';
+  if (triggerBtn) triggerBtn.textContent = '打包中...';
+  try {
+    const report = await buildDiagnosticReportText();
+    await navigator.clipboard.writeText(report);
+    if (triggerBtn) {
+      triggerBtn.textContent = '✓ 已复制诊断包';
+      setTimeout(() => {
+        triggerBtn.textContent = prevText;
+      }, 1800);
+    }
+  } catch (err: any) {
+    if (triggerBtn) triggerBtn.textContent = prevText;
+    alert(`复制诊断日志失败: ${err?.message || err}`);
+  }
+}
+
+async function downloadDiagnosticsFile(): Promise<void> {
+  const prevText = btnDownloadDiag.textContent || '💾 导出 .log';
+  btnDownloadDiag.textContent = '导出中...';
+  try {
+    const report = await buildDiagnosticReportText();
+    const blob = new Blob([report], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `pin-agent-diag-${stamp}.log`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    btnDownloadDiag.textContent = '✓ 已下载';
+    setTimeout(() => {
+      btnDownloadDiag.textContent = prevText;
+    }, 1600);
+  } catch (err: any) {
+    btnDownloadDiag.textContent = prevText;
+    alert(`导出日志失败: ${err?.message || err}`);
+  }
+}
+
+btnCopyDiag.addEventListener('click', () => void copyDiagnosticsToClipboard(btnCopyDiag));
+btnDownloadDiag.addEventListener('click', () => void downloadDiagnosticsFile());
 
 tabChat.addEventListener('click', () => {
   tabChat.classList.add('active');
@@ -279,16 +450,24 @@ function syncAgentDefaults(): void {
   const profile = config.agents.find((a) => a.id === selectedAgentId);
   if (!profile) return;
   proxyOverride = profile.proxyMode || 'auto';
-  readOnlyMode = profile.readOnlyDefault !== false;
+  if (!hasExplicitReadOnlyPref) {
+    readOnlyMode = profile.readOnlyDefault !== false;
+  }
   syncPillLabels();
 }
+
+const LOCK_CLOSED_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
+const EDIT_HTML_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
 
 function syncPillLabels(): void {
   lblAgent.textContent = selectedAgentId;
   lblProxy.textContent = PROXY_LABELS[proxyOverride] || proxyOverride;
   lblRepo.textContent = selectedRepoAlias || '无仓库';
-  lblLock.textContent = readOnlyMode ? '只读' : '可写';
   trigLock.classList.toggle('safe', readOnlyMode);
+  trigLock.classList.toggle('writable', !readOnlyMode);
+  trigLock.innerHTML = readOnlyMode
+    ? `${LOCK_CLOSED_SVG}<span id="lblLock">只读问答</span>`
+    : `${EDIT_HTML_SVG}<span id="lblLock">可改 HTML</span>`;
 }
 
 // --- Custom Popover Menus ---
@@ -443,6 +622,8 @@ trigRepo.addEventListener('click', () => {
 
 trigLock.addEventListener('click', () => {
   readOnlyMode = !readOnlyMode;
+  hasExplicitReadOnlyPref = true;
+  void chrome.storage.local.set({ userReadOnlyPref: readOnlyMode });
   syncPillLabels();
 });
 
@@ -871,6 +1052,7 @@ async function sendTurn(): Promise<void> {
   const assistant: TurnItem = {
     role: 'assistant',
     questionForTurn: prompt,
+    ranInReadOnly: readOnlyMode,
     text: '',
     thoughts: '',
     steps: [],
@@ -1038,6 +1220,17 @@ async function executeStreamForAssistantTurn(
         appendLog(ev.stream === 'stderr' ? 'err' : '', `[${ev.stream}] ${ev.line}`);
         break;
       }
+      case 'html_modified': {
+        assistant.htmlEdit = {
+          filePath: ev.filePath,
+          backupPath: ev.backupPath,
+          undone: false
+        };
+        appendLog('meta', `HTML MODIFIED ON DISK: ${ev.filePath} (backup=${ev.backupPath || 'none'})`);
+        void reloadLeftHtmlTabPreserveScroll();
+        renderAll();
+        break;
+      }
       case 'delta': {
         assistant.text += ev.text;
         renderAll();
@@ -1141,6 +1334,52 @@ async function executeStreamForAssistantTurn(
       renderAll();
     }
   }
+}
+
+async function reloadLeftHtmlTabPreserveScroll(): Promise<void> {
+  await syncActiveTab(false);
+  if (!targetTabId) return;
+  const ack = await chrome.tabs
+    .sendMessage(targetTabId, { type: 'pin-agent:reload-preserve-scroll' })
+    .catch(() => null);
+  if (!ack?.ok) {
+    await chrome.tabs.reload(targetTabId).catch(() => {});
+  }
+}
+
+async function undoDirectHtmlEdit(turn: TurnItem): Promise<void> {
+  if (!turn.htmlEdit?.backupPath || turn.htmlEdit.undone) return;
+  try {
+    const { baseUrl, headers } = await getBridgeAuthInfo();
+    const resp = await fetch(`${baseUrl}/api/html/restore-backup`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        filePath: turn.htmlEdit.filePath,
+        backupPath: turn.htmlEdit.backupPath
+      })
+    });
+    const res = await resp.json().catch(() => ({}));
+    if (!resp.ok || !res?.ok) {
+      throw new Error(res?.error || `HTTP ${resp.status}`);
+    }
+    turn.htmlEdit.undone = true;
+    appendLog('meta', `已撤销 HTML 原地修改并恢复备份: ${turn.htmlEdit.backupPath}`);
+    await reloadLeftHtmlTabPreserveScroll();
+    renderAll();
+  } catch (err: any) {
+    alert(`撤销修改失败: ${err?.message || err}`);
+  }
+}
+
+async function applyAnswerDirectlyIntoHtmlViaCli(question: string): Promise<void> {
+  if (isStreaming) return;
+  readOnlyMode = false;
+  hasExplicitReadOnlyPref = true;
+  await chrome.storage.local.set({ userReadOnlyPref: false });
+  syncPillLabels();
+  promptInput.value = `请把刚才关于「${question.slice(0, 60)}」的绘图/表格与详细拆解，按照当前本地 HTML 页面原有的排版样式直接原地写入我选中的章节中（不要破坏其余内容）。`;
+  await sendTurn();
 }
 
 function setStreamingState(streaming: boolean): void {
@@ -1290,6 +1529,29 @@ function renderAll(): void {
       wrap.appendChild(md);
     }
 
+    if (t.htmlEdit) {
+      const banner = document.createElement('div');
+      banner.className = 'html-edited-banner';
+      if (t.htmlEdit.undone) {
+        banner.innerHTML = `<span>⏪ 已撤销本次页面修改并还原原 HTML</span>`;
+      } else {
+        banner.innerHTML = `
+          <span>✅ 已原地写入左侧 HTML 并自动刷新</span>
+          <span class="html-edited-actions">
+            <button type="button" class="act-chip" data-act="reload">🔄 刷新</button>
+            ${t.htmlEdit.backupPath ? '<button type="button" class="act-chip" data-act="undo">⏪ 撤销修改</button>' : ''}
+          </span>
+        `;
+        banner
+          .querySelector('[data-act="reload"]')
+          ?.addEventListener('click', () => void reloadLeftHtmlTabPreserveScroll());
+        banner
+          .querySelector('[data-act="undo"]')
+          ?.addEventListener('click', () => void undoDirectHtmlEdit(t));
+      }
+      wrap.appendChild(banner);
+    }
+
     if (t.error) {
       const err = document.createElement('div');
       err.className = 'err-box';
@@ -1297,36 +1559,65 @@ function renderAll(): void {
       msgSpan.textContent = t.error;
       err.appendChild(msgSpan);
 
+      const actWrap = document.createElement('span');
+      actWrap.style.display = 'inline-flex';
+      actWrap.style.gap = '5px';
+
       if (!t.streaming && t.retryPayload) {
         const retryBtn = document.createElement('button');
         retryBtn.type = 'button';
         retryBtn.className = 'err-retry-btn';
         retryBtn.textContent = '↻ 重试本轮';
         retryBtn.addEventListener('click', () => void retryFailedAssistantTurn(t));
-        err.appendChild(retryBtn);
+        actWrap.appendChild(retryBtn);
       }
+
+      const copyDiagBtn = document.createElement('button');
+      copyDiagBtn.type = 'button';
+      copyDiagBtn.className = 'err-retry-btn';
+      copyDiagBtn.textContent = '📋 复制诊断';
+      copyDiagBtn.addEventListener('click', () => void copyDiagnosticsToClipboard(copyDiagBtn));
+      actWrap.appendChild(copyDiagBtn);
+
+      err.appendChild(actWrap);
       wrap.appendChild(err);
     }
 
     if (!t.streaming && t.text.trim()) {
       const bar = document.createElement('div');
       bar.className = 'turn-bar';
+      bar.style.flexWrap = 'wrap';
 
       const btnDistill = document.createElement('button');
       btnDistill.type = 'button';
       btnDistill.className = 'act-chip primary';
       btnDistill.innerHTML = `
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/></svg>
-        <span>${editingNoteId ? '提炼更新便签' : '提炼钉入段落'}</span>
+        <span>${editingNoteId ? '提炼更新便签' : '钉入折叠便签'}</span>
       `;
       btnDistill.addEventListener('click', () =>
         openPinSheet(t.questionForTurn || '', t.text, true)
       );
 
+      bar.appendChild(btnDistill);
+
+      // If this turn ran in Read-Only mode on a local file:// HTML page, offer 1-click "✏️ 让 CLI 直接改入 HTML"!
+      if (t.ranInReadOnly && targetFileUrl.startsWith('file://') && !t.htmlEdit) {
+        const btnWriteHtml = document.createElement('button');
+        btnWriteHtml.type = 'button';
+        btnWriteHtml.className = 'act-chip';
+        btnWriteHtml.title = '自动切换为「可改 HTML」模式，让 CLI 把本轮图表/讲解按原页面排版直接写入 HTML 章节';
+        btnWriteHtml.textContent = '✏️ 让 CLI 改入 HTML';
+        btnWriteHtml.addEventListener('click', () =>
+          void applyAnswerDirectlyIntoHtmlViaCli(t.questionForTurn || '')
+        );
+        bar.appendChild(btnWriteHtml);
+      }
+
       const btnQuick = document.createElement('button');
       btnQuick.type = 'button';
       btnQuick.className = 'act-chip';
-      btnQuick.textContent = editingNoteId ? '原话覆盖' : '直接钉入';
+      btnQuick.textContent = editingNoteId ? '原话覆盖' : '直接钉便签';
       btnQuick.addEventListener('click', () =>
         openPinSheet(t.questionForTurn || '', t.text, false)
       );
@@ -1341,7 +1632,6 @@ function renderAll(): void {
         setTimeout(() => (btnCopy.textContent = '复制'), 1300);
       });
 
-      bar.appendChild(btnDistill);
       bar.appendChild(btnQuick);
       bar.appendChild(btnCopy);
       wrap.appendChild(bar);

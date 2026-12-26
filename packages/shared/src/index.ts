@@ -167,6 +167,7 @@ export type ChatStreamEvent =
       durationSec?: number;
     }
   | { type: 'raw'; stream: 'stdout' | 'stderr'; line: string }
+  | { type: 'html_modified'; filePath: string; backupPath?: string }
   | { type: 'delta'; text: string }
   | { type: 'done'; fullText: string; sessionId?: string }
   | { type: 'error'; message: string };

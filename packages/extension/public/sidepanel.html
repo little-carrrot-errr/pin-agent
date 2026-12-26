@@ -183,23 +183,102 @@
     }
     .cli-log-view {
       flex: 1;
-      overflow-y: auto;
-      padding: 12px;
+      overflow: hidden;
       background: #09090b;
       color: #d4d4d8;
-      font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, monospace;
-      font-size: 11.5px;
-      line-height: 1.55;
       display: none;
       flex-direction: column;
-      gap: 4px;
     }
     .cli-log-view.active { display: flex; }
     .main-view.hidden { display: none; }
+    .log-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 7px 10px;
+      background: #121215;
+      border-bottom: 1px solid #27272a;
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+    .log-filters, .log-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .log-btn {
+      background: #1c1c21;
+      color: #d4d4d8;
+      border: 1px solid #2e2e36;
+      border-radius: 5px;
+      padding: 2px 8px;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", sans-serif;
+      font-size: 11px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: all 0.12s;
+      white-space: nowrap;
+    }
+    .log-btn:hover {
+      background: #27272a;
+      color: #ffffff;
+      border-color: #3f3f46;
+    }
+    .log-btn.active {
+      background: #f59e0b;
+      color: #09090b;
+      border-color: #f59e0b;
+      font-weight: 700;
+    }
+    .log-btn.primary {
+      background: rgba(56, 189, 248, 0.14);
+      color: #7dd3fc;
+      border-color: rgba(56, 189, 248, 0.35);
+    }
+    .log-btn.primary:hover {
+      background: rgba(56, 189, 248, 0.25);
+      color: #ffffff;
+    }
+    .log-stream {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, monospace;
+      font-size: 11.4px;
+      line-height: 1.55;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
     .log-line { word-break: break-all; white-space: pre-wrap; }
     .log-line.meta { color: #38bdf8; }
     .log-line.tool { color: #fbbf24; }
     .log-line.err { color: #f87171; }
+
+    .html-edited-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: rgba(16, 185, 129, 0.1);
+      border: 1px solid rgba(16, 185, 129, 0.32);
+      color: #059669;
+      font-size: 11.8px;
+      font-weight: 550;
+    }
+    html[data-theme="dark"] .html-edited-banner {
+      color: #34d399;
+    }
+    .html-edited-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
 
     /* Calm Minimal Empty State */
     .empty {
@@ -691,6 +770,11 @@
       color: #059669;
       background: rgba(16, 185, 129, 0.1);
     }
+    .pill-btn.writable {
+      color: var(--accent-ink);
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+    }
 
     .composer-right {
       display: inline-flex;
@@ -967,8 +1051,22 @@
     <!-- Structured Chat View -->
     <main id="chatView" class="main-view"></main>
 
-    <!-- Raw CLI Execution Log View -->
-    <section id="logView" class="cli-log-view"></section>
+    <!-- Raw CLI Execution Log View with Filter & 1-Click Diagnostic Export Toolbar -->
+    <section id="logView" class="cli-log-view">
+      <div class="log-toolbar">
+        <div class="log-filters">
+          <button id="fltLogAll" class="log-btn active" type="button">全部</button>
+          <button id="fltLogErr" class="log-btn" type="button">错误</button>
+          <button id="fltLogTool" class="log-btn" type="button">工具</button>
+        </div>
+        <div class="log-actions">
+          <button id="btnCopyDiag" class="log-btn primary" type="button" title="一键复制脱敏的完整环境+会话+CLI诊断包">📋 复制诊断</button>
+          <button id="btnDownloadDiag" class="log-btn" type="button" title="导出完整 .log 诊断日志文件到本地">💾 导出 .log</button>
+          <button id="btnClearLogs" class="log-btn" type="button" title="清空当前日志">清空</button>
+        </div>
+      </div>
+      <div id="logStream" class="log-stream"></div>
+    </section>
 
     <!-- Custom Popover Menu -->
     <div id="menuPopover" class="menu-popover"></div>
@@ -1009,9 +1107,9 @@
               <span id="lblRepo">无仓库</span>
             </button>
 
-            <button id="trigLock" class="pill-btn safe" type="button" title="只读保护：防止问答时修改代码仓">
+            <button id="trigLock" class="pill-btn safe" type="button" title="点击切换「🔒 只读问答」与「✏️ 可改 HTML（允许 CLI 直接原地修改左侧 HTML 章节并自动刷新/支持一键撤销）」">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-              <span id="lblLock">只读</span>
+              <span id="lblLock">只读问答</span>
             </button>
           </div>
 

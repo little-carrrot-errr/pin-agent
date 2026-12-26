@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -32,7 +33,24 @@ export interface BuiltCliInvocation {
   persistentKind?: 'agy-stream' | 'claude-stream';
 }
 
+export function resolveLocalHtmlPath(htmlFilePath?: string): string | undefined {
+  if (!htmlFilePath) return undefined;
+  try {
+    const pathname = htmlFilePath.startsWith('file://')
+      ? decodeURIComponent(new URL(htmlFilePath).pathname)
+      : htmlFilePath;
+    if (pathname && path.isAbsolute(pathname) && /\.x?html?$/i.test(pathname)) {
+      return pathname;
+    }
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
 export function resolveHtmlFileDir(htmlFilePath?: string): string | undefined {
+  const full = resolveLocalHtmlPath(htmlFilePath);
+  if (full) return path.dirname(full);
   if (!htmlFilePath) return undefined;
   try {
     const pathname = htmlFilePath.startsWith('file://')
@@ -44,6 +62,83 @@ export function resolveHtmlFileDir(htmlFilePath?: string): string | undefined {
     // ignore
   }
   return undefined;
+}
+
+export interface HtmlLocationHint {
+  absPath: string;
+  totalLines: number;
+  approxLine?: number;
+}
+
+export async function inspectHtmlTargetLocation(
+  htmlFilePath?: string,
+  selectedText?: string,
+  sectionHeading?: string
+): Promise<HtmlLocationHint | undefined> {
+  const absPath = resolveLocalHtmlPath(htmlFilePath);
+  if (!absPath) return undefined;
+  try {
+    const raw = await fs.readFile(absPath, 'utf8');
+    const lines = raw.split(/\r?\n/);
+    let approxLine: number | undefined;
+
+    const candidates = [
+      selectedText?.trim().slice(0, 64),
+      selectedText?.trim().split(/\s+/).slice(0, 4).join(' '),
+      sectionHeading?.trim().slice(0, 48)
+    ].filter((s): s is string => Boolean(s && s.length >= 3));
+
+    for (const needle of candidates) {
+      const idx = raw.indexOf(needle);
+      if (idx >= 0) {
+        approxLine = raw.slice(0, idx).split(/\r?\n/).length;
+        break;
+      }
+    }
+
+    return {
+      absPath,
+      totalLines: lines.length,
+      approxLine
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+async function createPreEditHtmlSnapshot(
+  absHtmlPath: string
+): Promise<{ backupPath: string; hashBefore: string } | undefined> {
+  try {
+    const content = await fs.readFile(absHtmlPath);
+    const hashBefore = crypto.createHash('sha256').update(content).digest('hex');
+    const dir = path.dirname(absHtmlPath);
+    const backupDir = path.join(dir, '.pin-backup');
+    await fs.mkdir(backupDir, { recursive: true });
+    const base = path.basename(absHtmlPath);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backupPath = path.join(backupDir, `${base}.${stamp}.cli-edit.bak`);
+    await fs.writeFile(backupPath, content);
+
+    // Keep latest 20 .cli-edit.bak snapshots per folder so disk never bloats
+    void fs
+      .readdir(backupDir)
+      .then(async (names) => {
+        const matching = names
+          .filter((n) => n.startsWith(base + '.') && n.endsWith('.cli-edit.bak'))
+          .sort();
+        if (matching.length > 20) {
+          for (const old of matching.slice(0, matching.length - 20)) {
+            await fs.unlink(path.join(backupDir, old)).catch(() => {});
+          }
+        }
+      })
+      .catch(() => {});
+
+    return { backupPath, hashBefore };
+  } catch {
+    return undefined;
+  }
 }
 
 export function resolveCwdForTurn(
@@ -68,6 +163,7 @@ export function composeContextualPrompt(
     hasRepo: boolean;
     isFollowupTurnInSameProcess: boolean;
     imagePaths?: string[];
+    htmlLocation?: HtmlLocationHint;
   }
 ): string {
   const ctx = req.htmlContext;
@@ -78,14 +174,25 @@ export function composeContextualPrompt(
 
   const roGuard = opts.readOnly
     ? opts.hasRepo
-      ? '（侧栏只读考证模式：请结合关联代码仓库检索真实源码并给出文件名与行号依据；请直接在对话中输出结论/图表，严禁修改任何文件，也无需自行读取或编辑本地 HTML 页面——用户点击回答下方「钉入便签」即可自动写入 HTML。）'
+      ? '（侧栏只读考证模式：请结合关联代码仓库检索真实源码并给出文件名与行号依据；请直接在对话中输出结论/图表，严禁修改任何文件，也无需读取或编辑本地 HTML 页面——用户点击回答下方「钉入便签」即可自动写入 HTML。）'
       : '（侧栏只读对话模式 · 未绑定外部代码仓库：请直接基于下方附带的段落/截图与技术原理在对话中快速作答或绘制图表；切勿自行扫描或修改本地 HTML 文件——用户点击回答下方「钉入便签」即可一键嵌入页面。）'
-    : '';
+    : opts.htmlLocation
+      ? [
+          '【✏️ 当前已开启「可改 HTML」直编模式 — 允许直接原地修改左侧本地 HTML 文件】：',
+          `- 目标 HTML 文件绝对路径：${opts.htmlLocation.absPath}（共 ${opts.htmlLocation.totalLines} 行）`,
+          opts.htmlLocation.approxLine
+            ? `- 用户选中内容所在精确行号：约第 ${opts.htmlLocation.approxLine} 行（请直接用 read_file 读取第 ${Math.max(1, opts.htmlLocation.approxLine - 45)}~${Math.min(opts.htmlLocation.totalLines, opts.htmlLocation.approxLine + 95)} 行附近，切勿从第 1 行盲扫整份文件！）`
+            : '- 请先用 grep_search 定位目标章节行号后再读取对应片段，切勿盲扫整份大文件。',
+          '- 原地修改铁律：若用户希望将绘图（如内联 <svg class="arch-svg"> / .diagram-box）、对比表格（<table class="cmp-table"> 或 .sn-table）或深入讲解补充进该章节，请严格复用该 HTML 文件已有的 CSS 类名与排版风格，使用局部精确编辑工具（edit_file / replace_file_content）写入目标位置，严禁破坏文件其余章节与脚本！修改完成后请在对话中简明汇总新增/修改要点（浏览器会自动刷新左侧页面展示你的修改）。'
+        ].join('\n')
+      : '';
 
   const followupRoHint =
     opts.readOnly && opts.isFollowupTurnInSameProcess
       ? '（提醒：当前仍为侧栏只读对话模式，请直接在回复中输出内容或时序图，切勿自行读取/修改本地 HTML 文件；用户可通过侧栏「钉入便签」按钮一键嵌入页面。）'
-      : '';
+      : !opts.readOnly && opts.isFollowupTurnInSameProcess && opts.htmlLocation
+        ? `（提醒：当前处于「可改 HTML」模式，目标文件：${opts.htmlLocation.absPath}${opts.htmlLocation.approxLine ? `，当前选中处约第 ${opts.htmlLocation.approxLine} 行` : ''}；如需修改页面请直接局部精确编辑该 HTML 文件。）`
+        : '';
 
   const imageSection =
     imagePaths.length > 0
@@ -140,6 +247,21 @@ export function supportsPersistentStream(agent: AgentProfile): 'agy-stream' | 'c
   return null;
 }
 
+const AGY_READONLY_SESSION_SETTINGS = JSON.stringify({
+  permissions: {
+    allow: [
+      'read_file(*)',
+      'command(git status)',
+      'command(git log)',
+      'command(git diff)',
+      'command(git show)',
+      'command(rg)',
+      'command(grep)'
+    ],
+    deny: ['write_file(*)']
+  }
+});
+
 export function buildPersistentCliInvocation(
   agent: AgentProfile,
   kind: 'agy-stream' | 'claude-stream',
@@ -157,9 +279,14 @@ export function buildPersistentCliInvocation(
     ];
     if (lowEffortFastMode) {
       // Gemini Helium (Low) is available on 100% of Antigravity plans and distills JSON 5x faster without burning frontier quota
-      args.push('--model=gemini-helium-low');
+      args.push('--model=gemini-helium-low', `--settings=${AGY_READONLY_SESSION_SETTINGS}`);
     } else {
-      if (!readOnly) args.push('--mode=accept-edits');
+      if (readOnly) {
+        args.push(`--settings=${AGY_READONLY_SESSION_SETTINGS}`);
+      } else {
+        // User explicitly switched Side Panel to writable mode ("✏️ 可改 HTML") -> grant headless tool execution
+        args.push('--dangerously-skip-permissions');
+      }
       if (agent.model) args.push(`--model=${agent.model}`);
     }
     for (const dir of workspacePaths) {
@@ -182,7 +309,7 @@ export function buildPersistentCliInvocation(
   if (lowEffortFastMode) {
     args.push('--effort', 'low', '--tools', '');
   }
-  args.push('--permission-mode', readOnly ? 'plan' : 'acceptEdits');
+  args.push('--permission-mode', readOnly ? 'plan' : 'bypassPermissions');
   if (agent.model) args.push('--model', agent.model);
   for (const dir of workspacePaths) {
     args.push('--add-dir', dir);
@@ -227,6 +354,7 @@ export function buildCliInvocation(
   // 1. Antigravity CLI (`agy`) one-shot mode (used for standalone distill/verify when no dialogId)
   if (cmdBase === 'agy' || id === 'agy') {
     const args: string[] = ['--output-format=stream-json', '--disable-slash-commands'];
+    if (!readOnly) args.push('--dangerously-skip-permissions');
     if (agent.model) args.push(`--model=${agent.model}`);
     for (const dir of workspacePaths) {
       args.push('--add-dir', dir);
@@ -245,7 +373,7 @@ export function buildCliInvocation(
       '--output-format',
       'stream-json'
     ];
-    if (readOnly) args.push('--permission-mode', 'plan');
+    args.push('--permission-mode', readOnly ? 'plan' : 'bypassPermissions');
     if (agent.model) args.push('--model', agent.model);
     for (const dir of workspacePaths) {
       args.push('--add-dir', dir);
@@ -268,7 +396,7 @@ export function buildCliInvocation(
 
   // 4. Gemini CLI (`gemini`)
   if (cmdBase === 'gemini' || id === 'gemini') {
-    const args: string[] = ['-o', 'stream-json', '--approval-mode', readOnly ? 'plan' : 'auto_edit'];
+    const args: string[] = ['-o', 'stream-json', '--approval-mode', readOnly ? 'plan' : 'yolo'];
     if (agent.model) args.push('-m', agent.model);
     for (const dir of workspacePaths) {
       args.push('--include-directories', dir);
@@ -283,7 +411,13 @@ export function buildCliInvocation(
     const imgArgs = imagePaths.flatMap((img) => ['-i', img]);
     const args: string[] = sessionId
       ? ['exec', 'resume', sessionId, '--json', ...imgArgs, '-']
-      : ['exec', '--json', ...(readOnly ? ['--sandbox', 'read-only'] : []), ...imgArgs, '-'];
+      : [
+          'exec',
+          '--json',
+          ...(readOnly ? ['--sandbox', 'read-only'] : ['--full-auto']),
+          ...imgArgs,
+          '-'
+        ];
     if (agent.model) args.push('-m', agent.model);
     return { command: agent.command, args, stdinText: fullPrompt, cwd: primaryCwd };
   }
@@ -467,6 +601,20 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
             output: typeof su.tool_info?.output === 'string' ? su.tool_info.output : undefined,
             durationSec: typeof su.duration_seconds === 'number' ? su.duration_seconds : undefined
           });
+        } else if (su.state === 'ERROR') {
+          const toolErr =
+            su.tool_info?.error?.message ||
+            su.error_message ||
+            '工具调用被拒绝或执行失败';
+          const firstLine = String(toolErr).split(/\r?\n/)[0].slice(0, 120);
+          events.push({
+            type: 'tool',
+            name: realToolName,
+            state: 'done',
+            summary: paramSummary,
+            output: `⚠️ ${firstLine}`,
+            durationSec: typeof su.duration_seconds === 'number' ? su.duration_seconds : undefined
+          });
         }
       }
 
@@ -487,6 +635,15 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
       if (typeof r.response === 'string' && r.response && !state.fullText) {
         state.fullText = r.response;
         events.push({ type: 'delta', text: r.response });
+      }
+      if (Array.isArray(r.denied_actions) && r.denied_actions.length > 0 && !state.fullText) {
+        const names = r.denied_actions
+          .map((d: any) => d?.display_name || d?.action || 'tool')
+          .join(', ');
+        events.push({
+          type: 'error',
+          message: `当前处于「🔒 只读问答」保护模式，CLI 请求的写文件/命令操作 (${names}) 被自动拦截。如需让 CLI 直接原地修改左侧 HTML 页面，请点击左下角切换为「✏️ 可改 HTML」后重试。`
+        });
       }
       return events;
     }
@@ -780,6 +937,10 @@ function spawnPersistentSession(
   rlErr.on('line', (errLine) => {
     const trimmed = errLine.trim();
     if (!trimmed) return;
+    // Filter harmless non-PTY interactive zsh startup warnings (e.g. `can't change option: zle`)
+    if (!sess.sawShellSentinel && /can't change option:\s*zle/i.test(trimmed)) {
+      return;
+    }
     const active = sess.activeTurn;
     if (active) {
       active.onEvent({ type: 'raw', stream: 'stderr', line: trimmed });
@@ -883,6 +1044,14 @@ async function runPersistentTurn(
     });
   }
 
+  const htmlLocation = !readOnly
+    ? await inspectHtmlTargetLocation(
+        req.htmlContext?.filePath,
+        req.htmlContext?.selectedText,
+        req.htmlContext?.sectionHeading
+      )
+    : undefined;
+
   // Only include selected quote header if it's Turn 1 OR the user selected a DIFFERENT quote on the page!
   const currentQuote = req.htmlContext?.selectedText || '';
   const quoteChanged = Boolean(currentQuote && currentQuote !== sess.lastSelectedQuote);
@@ -897,7 +1066,8 @@ async function runPersistentTurn(
       readOnly,
       hasRepo: workspacePaths.length > 0,
       isFollowupTurnInSameProcess: reusedProcess,
-      imagePaths
+      imagePaths,
+      htmlLocation
     }
   );
 
@@ -1005,10 +1175,35 @@ export async function runAgentChatStream(
   );
   const imagePaths = await materializeImageAttachments(req.images);
 
+  // Snapshot local HTML file BEFORE a writable CLI turn so we can detect live edits & offer 1-click Undo!
+  const targetAbsHtml = !readOnly ? resolveLocalHtmlPath(req.htmlContext?.filePath) : undefined;
+  const preSnapshot = targetAbsHtml ? await createPreEditHtmlSnapshot(targetAbsHtml) : undefined;
+
+  const checkAndEmitHtmlModified = async () => {
+    if (!targetAbsHtml || !preSnapshot) return;
+    try {
+      const afterBuf = await fs.readFile(targetAbsHtml);
+      const hashAfter = crypto.createHash('sha256').update(afterBuf).digest('hex');
+      if (hashAfter !== preSnapshot.hashBefore) {
+        onEvent({
+          type: 'html_modified',
+          filePath: targetAbsHtml,
+          backupPath: preSnapshot.backupPath
+        });
+      } else {
+        // Clean up unused pre-edit backup if CLI didn't touch the HTML file
+        await fs.unlink(preSnapshot.backupPath).catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   // Use persistent live CLI process whenever `dialogId` is present and CLI supports stream-json stdio!
   const persistentKind = req.dialogId ? supportsPersistentStream(agent) : null;
   if (req.dialogId && persistentKind) {
-    return runPersistentTurn(
+    let bufferedDone: ChatStreamEvent | null = null;
+    const res = await runPersistentTurn(
       config,
       agent,
       persistentKind,
@@ -1018,9 +1213,18 @@ export async function runAgentChatStream(
       imagePaths,
       readOnly,
       sandboxDir,
-      onEvent,
+      (ev) => {
+        if (ev.type === 'done') {
+          bufferedDone = ev;
+        } else {
+          onEvent(ev);
+        }
+      },
       signal
     );
+    await checkAndEmitHtmlModified();
+    if (bufferedDone) onEvent(bufferedDone);
+    return res;
   }
 
   if (imagePaths.length > 0) {
@@ -1029,6 +1233,14 @@ export async function runAgentChatStream(
       label: `已挂载 ${imagePaths.length} 张截图 (${imagePaths.map((p) => path.basename(p)).join(', ')})`
     });
   }
+
+  const htmlLocation = !readOnly
+    ? await inspectHtmlTargetLocation(
+        req.htmlContext?.filePath,
+        req.htmlContext?.selectedText,
+        req.htmlContext?.sectionHeading
+      )
+    : undefined;
 
   // Fallback one-shot execution (for standalone distill / verify / CLIs without stream-json stdin)
   const fallbackCwd = resolveCwdForTurn(
@@ -1046,7 +1258,8 @@ export async function runAgentChatStream(
       readOnly,
       hasRepo: workspacePaths.length > 0,
       isFollowupTurnInSameProcess: Boolean(req.sessionId),
-      imagePaths
+      imagePaths,
+      htmlLocation
     }
   );
   const invocation = buildCliInvocation(
@@ -1135,9 +1348,10 @@ export async function runAgentChatStream(
       reject(err);
     });
 
-    child.on('close', (code) => {
+    child.on('close', async (code) => {
       signal?.removeEventListener('abort', onAbort);
       if (signal?.aborted) {
+        await checkAndEmitHtmlModified();
         onEvent({ type: 'done', fullText: state.fullText, sessionId: state.sessionId });
         resolve({ fullText: state.fullText, sessionId: state.sessionId });
         return;
@@ -1148,6 +1362,7 @@ export async function runAgentChatStream(
         reject(new Error(errMsg));
         return;
       }
+      await checkAndEmitHtmlModified();
       onEvent({ type: 'done', fullText: state.fullText, sessionId: state.sessionId });
       resolve({ fullText: state.fullText, sessionId: state.sessionId });
     });

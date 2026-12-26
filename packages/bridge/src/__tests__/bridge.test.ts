@@ -12,6 +12,7 @@ import {
   composeContextualPrompt,
   extractJsonDraft,
   fallbackMarkdownToNoteDraft,
+  inspectHtmlTargetLocation,
   parseCliOutputLine,
   resolveCwdForTurn,
   simpleMarkdownToHtml,
@@ -315,6 +316,44 @@ describe('Multi-CLI invocation & stream parser', () => {
       )
     ).toEqual([]);
     expect(agyState.fullText).toBe('你好！');
+
+    // Verify tool ERROR state and headless denied_actions fallback message (never silent 0-char blank!)
+    const deniedState: StreamParserState = { emittedIncrementalDelta: false, fullText: '' };
+    const errToolEv = parseCliOutputLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 2,
+          state: 'ERROR',
+          step_type: 'tool',
+          tool_name: 'run_command',
+          tool_info: {
+            parameters: { CommandLine: 'ls -la' },
+            error: { message: 'permission check failed' }
+          }
+        }
+      }),
+      deniedState
+    );
+    expect(errToolEv[0]).toMatchObject({
+      type: 'tool',
+      name: 'run_command',
+      state: 'done',
+      output: '⚠️ permission check failed'
+    });
+
+    const deniedResultEv = parseCliOutputLine(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          status: 'SUCCESS',
+          response: '',
+          denied_actions: [{ action: 'command', display_name: 'Bash' }]
+        }
+      }),
+      deniedState
+    );
+    expect(deniedResultEv[0]?.type).toBe('error');
   });
 });
 
@@ -462,6 +501,42 @@ describe('Bridge server security guardrails', () => {
         }
       });
       expect(swResp.status).toBe(200);
+
+      // Verify sanitized /api/diagnostics endpoint and /api/html/restore-backup + exact line locator
+      const diagResp = await fetch(`${base}/api/diagnostics`, {
+        headers: {
+          'X-Pin-Agent-Client': 'extension',
+          'X-Pin-Agent-Extension-Id': 'abcdefghijklmnopabcdefghijklmnop'
+        }
+      });
+      expect(diagResp.status).toBe(200);
+      const diagJson = (await diagResp.json()) as { ok: boolean; bridgeVersion: string };
+      expect(diagJson.ok).toBe(true);
+      expect(diagJson.bridgeVersion).toBe('0.4.2');
+
+      const tmpDir = `/tmp/pin-agent-restore-${Date.now()}`;
+      await fs.mkdir(`${tmpDir}/.pin-backup`, { recursive: true });
+      const htmlPath = `${tmpDir}/book.html`;
+      const bakPath = `${tmpDir}/.pin-backup/book.html.bak`;
+      await fs.writeFile(htmlPath, 'line1\nline2\n<h3>B5 · MySQL InnoDB 索引</h3>\nline4\n', 'utf8');
+      await fs.writeFile(bakPath, 'ORIGINAL_HTML', 'utf8');
+
+      const loc = await inspectHtmlTargetLocation(`file://${htmlPath}`, 'B5 · MySQL InnoDB 索引');
+      expect(loc?.approxLine).toBe(3);
+
+      await fs.writeFile(htmlPath, 'MODIFIED_BY_CLI', 'utf8');
+      const restoreResp = await fetch(`${base}/api/html/restore-backup`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Pin-Agent-Client': 'extension',
+          'X-Pin-Agent-Extension-Id': 'abcdefghijklmnopabcdefghijklmnop'
+        },
+        body: JSON.stringify({ filePath: `file://${htmlPath}`, backupPath: bakPath })
+      });
+      expect(restoreResp.status).toBe(200);
+      expect(await fs.readFile(htmlPath, 'utf8')).toBe('ORIGINAL_HTML');
+      await fs.rm(tmpDir, { recursive: true, force: true });
     } finally {
       await handle.close();
       process.env.PIN_AGENT_HOME = prevHome;

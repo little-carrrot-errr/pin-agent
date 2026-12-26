@@ -14,6 +14,7 @@ import type {
 } from '@pin-agent/shared';
 import {
   detectInstalledAgents,
+  getConfigDir,
   getConfigPath,
   loadConfig,
   loadOrCreateToken,
@@ -25,6 +26,7 @@ import {
   distillConversationToNote,
   getActivePersistentSessionsInfo,
   prewarmDistillerSession,
+  resolveLocalHtmlPath,
   runAgentChatStream
 } from './cli-runner.js';
 import { applyDiscoveryToConfig, discoverLocalEnvironment } from './discover.js';
@@ -366,6 +368,90 @@ export async function startBridgeServer(opts?: {
         });
         const draft = await distillConversationToNote(config, body, ac.signal);
         sendJson(res, 200, { ok: true, draft });
+        return;
+      }
+
+      // GET /api/diagnostics (sanitized full bug-report bundle: masked config, active sessions, daemon log tails)
+      if (req.method === 'GET' && url.pathname === '/api/diagnostics') {
+        const config = await loadConfig();
+        const detectedAgents = await detectInstalledAgents(config.agents);
+        const logDir = getConfigDir();
+        const readTailMasked = async (filename: string, maxLines = 100): Promise<string[]> => {
+          try {
+            const raw = await fs.readFile(path.join(logDir, filename), 'utf8');
+            return raw
+              .split(/\r?\n/)
+              .filter(Boolean)
+              .slice(-maxLines)
+              .map((line) => maskProxyCredentials(line));
+          } catch {
+            return [];
+          }
+        };
+
+        sendJson(res, 200, {
+          ok: true,
+          timestamp: new Date().toISOString(),
+          bridgeVersion: '0.4.2',
+          platform: process.platform,
+          arch: process.arch,
+          nodeVersion: process.version,
+          inFlightStreams,
+          activePersistentSessions: getActivePersistentSessionsInfo(),
+          sanitizedConfig: {
+            defaultAgentId: config.defaultAgentId,
+            defaultTheme: config.defaultTheme,
+            proxy: {
+              mode: config.proxy.mode,
+              httpProxy: maskProxyCredentials(config.proxy.httpProxy || ''),
+              socksProxy: maskProxyCredentials(config.proxy.socksProxy || ''),
+              shellInit: config.proxy.shellInit || '',
+              noProxy: config.proxy.noProxy
+            },
+            agents: config.agents.map((a) => ({
+              id: a.id,
+              command: a.command,
+              enabled: a.enabled,
+              protocol: a.protocol,
+              proxyMode: a.proxyMode,
+              readOnlyDefault: a.readOnlyDefault,
+              model: a.model || '',
+              customEnvKeys: Object.keys(a.env || {})
+            })),
+            workspaceAliases: config.workspaces.map((w) => ({
+              alias: w.alias,
+              ideScheme: w.ideScheme || 'vscode'
+            }))
+          },
+          detectedAgents: detectedAgents.map((d) => ({
+            id: d.id,
+            installed: d.installed
+          })),
+          bridgeStdoutTail: await readTailMasked('bridge.log', 80),
+          bridgeStderrTail: await readTailMasked('bridge.err.log', 80)
+        });
+        return;
+      }
+
+      // POST /api/html/restore-backup (1-click Undo after direct CLI HTML modification)
+      if (req.method === 'POST' && url.pathname === '/api/html/restore-backup') {
+        const body = await readJsonBody<{ filePath: string; backupPath: string }>(req);
+        const absHtml = resolveLocalHtmlPath(body.filePath);
+        if (!absHtml || !body.backupPath || !path.isAbsolute(body.backupPath)) {
+          sendJson(res, 400, { ok: false, error: '无效的 HTML 或备份路径' });
+          return;
+        }
+        const expectedBackupDir = path.join(path.dirname(absHtml), '.pin-backup');
+        const resolvedBackup = path.resolve(body.backupPath);
+        if (!resolvedBackup.startsWith(path.resolve(expectedBackupDir) + path.sep)) {
+          sendJson(res, 403, { ok: false, error: '备份路径校验未通过' });
+          return;
+        }
+        const backupBuf = await fs.readFile(resolvedBackup);
+        const tmpRestore = `${absHtml}.restore.${process.pid}`;
+        await fs.writeFile(tmpRestore, backupBuf);
+        await fs.rename(tmpRestore, absHtml);
+        sendJson(res, 200, { ok: true, restoredPath: absHtml });
         return;
       }
 

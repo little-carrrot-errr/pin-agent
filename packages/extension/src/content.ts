@@ -44,6 +44,23 @@ interface PickCandidate {
   const lifecycleAbort = new AbortController();
   const { signal } = lifecycleAbort;
 
+  // Restore scroll position seamlessly after a live CLI HTML edit auto-refresh!
+  try {
+    const savedScroll = sessionStorage.getItem('__pin_agent_restore_scroll__');
+    if (savedScroll) {
+      sessionStorage.removeItem('__pin_agent_restore_scroll__');
+      const parsed = JSON.parse(savedScroll) as { x: number; y: number; ts: number };
+      if (Date.now() - parsed.ts < 15_000) {
+        const applyScroll = () => window.scrollTo({ left: parsed.x, top: parsed.y, behavior: 'instant' as ScrollBehavior });
+        applyScroll();
+        requestAnimationFrame(applyScroll);
+        window.addEventListener('load', applyScroll, { once: true });
+      }
+    }
+  } catch {
+    // ignore
+  }
+
   document.getElementById('pin-agent-ext-host')?.remove();
   document.documentElement.dataset.pinAgentExt = 'active';
 
@@ -1123,6 +1140,20 @@ interface PickCandidate {
         pageTitle: document.title,
         metaRepo: metaRepo || ''
       });
+      return false;
+    }
+
+    if (msg?.type === 'pin-agent:reload-preserve-scroll') {
+      try {
+        sessionStorage.setItem(
+          '__pin_agent_restore_scroll__',
+          JSON.stringify({ x: window.scrollX, y: window.scrollY, ts: Date.now() })
+        );
+      } catch {
+        // ignore
+      }
+      sendResponse({ ok: true });
+      setTimeout(() => location.reload(), 30);
       return false;
     }
 
