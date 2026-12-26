@@ -11,6 +11,7 @@ import {
   type AgentProfile,
   type PinAgentConfig
 } from '@pin-agent/shared';
+import { applyDiscoveryToConfig, discoverLocalEnvironment } from './discover.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -68,8 +69,20 @@ export async function loadConfig(): Promise<PinAgentConfig> {
     };
     return merged;
   } catch {
-    await saveConfig(defaults);
-    return defaults;
+    if (process.env.VITEST || process.env.NODE_ENV === 'test') {
+      await saveConfig(defaults);
+      return defaults;
+    }
+    // First boot: automatically discover installed CLIs, shell `proxy_on`, and local git repos!
+    try {
+      const report = await discoverLocalEnvironment();
+      const autoConfigured = applyDiscoveryToConfig(defaults, report);
+      await saveConfig(autoConfigured);
+      return autoConfigured;
+    } catch {
+      await saveConfig(defaults);
+      return defaults;
+    }
   }
 }
 

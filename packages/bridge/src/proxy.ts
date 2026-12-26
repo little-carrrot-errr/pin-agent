@@ -1,4 +1,6 @@
 import net from 'node:net';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import {
   DEFAULT_NO_PROXY,
   type AgentProfile,
@@ -6,6 +8,10 @@ import {
   type GlobalProxyConfig,
   type PinAgentConfig
 } from '@pin-agent/shared';
+
+const execFileAsync = promisify(execFile);
+
+export const SHELL_STDOUT_SENTINEL = '__PIN_AGENT_STREAM_START__';
 
 const PROXY_ENV_KEYS = [
   'HTTP_PROXY',
@@ -23,6 +29,58 @@ export interface ResolvedProxyExecution {
   proxyDetail: string;
   /** Non-empty only when global proxy mode is 'shell' and proxy is active */
   shellInitCommand?: string;
+}
+
+let cachedShellHookProbe: {
+  hook: string;
+  checkedAt: number;
+  exists: boolean;
+  exportedUrl?: string;
+} | null = null;
+
+export async function inspectShellProxyHook(
+  shellInit: string
+): Promise<{ exists: boolean; exportedUrl?: string }> {
+  if (process.platform === 'win32' || !shellInit.trim()) {
+    return { exists: false };
+  }
+  const hook = shellInit.trim();
+  if (cachedShellHookProbe && cachedShellHookProbe.hook === hook && Date.now() - cachedShellHookProbe.checkedAt < 30_000) {
+    return {
+      exists: cachedShellHookProbe.exists,
+      exportedUrl: cachedShellHookProbe.exportedUrl
+    };
+  }
+
+  const shellBin = process.env.SHELL || '/bin/zsh';
+  const isSimpleIdent = /^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(hook);
+  const script = isSimpleIdent
+    ? `if type ${hook} >/dev/null 2>&1; then ${hook} >/dev/null 2>&1; printf "__PA_HOOK_OK__|%s" "\${HTTP_PROXY:-\${http_proxy:-\${ALL_PROXY:-\${all_proxy:-}}}}"; else printf "__PA_HOOK_NO__|"; fi`
+    : `{ ${hook}; } >/dev/null 2>&1; printf "__PA_HOOK_OK__|%s" "\${HTTP_PROXY:-\${http_proxy:-\${ALL_PROXY:-\${all_proxy:-}}}}"`;
+
+  try {
+    const { stdout } = await execFileAsync(shellBin, ['-ic', script], { timeout: 4500 });
+    const okIdx = stdout.lastIndexOf('__PA_HOOK_OK__|');
+    if (okIdx >= 0) {
+      const exportedUrl = stdout
+        .slice(okIdx + '__PA_HOOK_OK__|'.length)
+        .trim()
+        .split(/\r?\n/)[0]
+        ?.trim();
+      cachedShellHookProbe = {
+        hook,
+        checkedAt: Date.now(),
+        exists: true,
+        exportedUrl: exportedUrl || undefined
+      };
+      return { exists: true, exportedUrl: exportedUrl || undefined };
+    }
+  } catch {
+    // ignore shell error
+  }
+
+  cachedShellHookProbe = { hook, checkedAt: Date.now(), exists: false };
+  return { exists: false };
 }
 
 export function parseHostPortFromProxyUrl(proxyUrl: string): { host: string; port: number } | null {
@@ -43,7 +101,7 @@ export function parseHostPortFromProxyUrl(proxyUrl: string): { host: string; por
 export function probeTcpPort(
   host: string,
   port: number,
-  timeoutMs = 500
+  timeoutMs = 600
 ): Promise<{ alive: boolean; latencyMs: number; error?: string }> {
   const started = Date.now();
   return new Promise((resolve) => {
@@ -138,6 +196,59 @@ export async function resolveProxyForAgent(
   }
 
   const proxyCfg: GlobalProxyConfig = config.proxy;
+
+  // Priority 1: Shell pre-hook mode (e.g. `proxy_on` in ~/.zshrc)
+  if (proxyCfg.mode === 'shell' && proxyCfg.shellInit?.trim() && process.platform !== 'win32') {
+    const hookCmd = proxyCfg.shellInit.trim();
+    if (effectiveMode === 'auto') {
+      const hookInfo = await inspectShellProxyHook(hookCmd);
+      if (!hookInfo.exists) {
+        return {
+          env: stripProxyEnv(mergedBase),
+          proxyActive: false,
+          effectiveMode,
+          proxyDetail: `智能直连 (当前机器未定义 ${hookCmd})`
+        };
+      }
+      if (hookInfo.exportedUrl) {
+        const hp = parseHostPortFromProxyUrl(hookInfo.exportedUrl);
+        if (hp) {
+          const probe = await probeTcpPort(hp.host, hp.port, Math.max(proxyCfg.probeTimeoutMs || 800, 800));
+          if (!probe.alive) {
+            return {
+              env: stripProxyEnv(mergedBase),
+              proxyActive: false,
+              effectiveMode,
+              proxyDetail: `智能直连 (${hookCmd} 目标 ${hp.host}:${hp.port} 不可达)`
+            };
+          }
+          const env = stripProxyEnv(mergedBase);
+          env.NO_PROXY = proxyCfg.noProxy || DEFAULT_NO_PROXY;
+          env.no_proxy = env.NO_PROXY;
+          return {
+            env,
+            proxyActive: true,
+            effectiveMode,
+            proxyDetail: `智能代理 (${hookCmd} -> ${hp.host}:${hp.port}, ${probe.latencyMs}ms)`,
+            shellInitCommand: hookCmd
+          };
+        }
+      }
+    }
+
+    const env = stripProxyEnv(mergedBase);
+    env.NO_PROXY = proxyCfg.noProxy || DEFAULT_NO_PROXY;
+    env.no_proxy = env.NO_PROXY;
+    return {
+      env,
+      proxyActive: true,
+      effectiveMode,
+      proxyDetail: `Shell 代理钩子 (${hookCmd})`,
+      shellInitCommand: hookCmd
+    };
+  }
+
+  // Priority 2: Standard Proxy URL mode
   const candidateUrl = (proxyCfg.httpProxy || proxyCfg.socksProxy || '').trim();
   const target = parseHostPortFromProxyUrl(candidateUrl);
 
@@ -152,37 +263,11 @@ export async function resolveProxyForAgent(
           proxyDetail: `智能直连 (代理端口 ${target.host}:${target.port} 未启动)`
         };
       }
-      if (proxyCfg.mode === 'shell' && proxyCfg.shellInit?.trim() && process.platform !== 'win32') {
-        const env = stripProxyEnv(mergedBase);
-        env.NO_PROXY = proxyCfg.noProxy || DEFAULT_NO_PROXY;
-        env.no_proxy = env.NO_PROXY;
-        return {
-          env,
-          proxyActive: true,
-          effectiveMode,
-          proxyDetail: `智能代理已启用 (Shell: ${proxyCfg.shellInit.trim()}, ${probe.latencyMs}ms)`,
-          shellInitCommand: proxyCfg.shellInit.trim()
-        };
-      }
       return {
         env: applyProxyUrlEnv(mergedBase, proxyCfg.httpProxy, proxyCfg.socksProxy, proxyCfg.noProxy),
         proxyActive: true,
         effectiveMode,
         proxyDetail: `智能代理已启用 (${target.host}:${target.port}, ${probe.latencyMs}ms)`
-      };
-    }
-
-    // Shell-only mode without parseable URL
-    if (proxyCfg.mode === 'shell' && proxyCfg.shellInit?.trim() && process.platform !== 'win32') {
-      const env = stripProxyEnv(mergedBase);
-      env.NO_PROXY = proxyCfg.noProxy || DEFAULT_NO_PROXY;
-      env.no_proxy = env.NO_PROXY;
-      return {
-        env,
-        proxyActive: true,
-        effectiveMode,
-        proxyDetail: `Shell 按需钩子 (${proxyCfg.shellInit.trim()})`,
-        shellInitCommand: proxyCfg.shellInit.trim()
       };
     }
 
@@ -194,20 +279,7 @@ export async function resolveProxyForAgent(
     };
   }
 
-  // effectiveMode === 'on'
-  if (proxyCfg.mode === 'shell' && proxyCfg.shellInit?.trim() && process.platform !== 'win32') {
-    const env = stripProxyEnv(mergedBase);
-    env.NO_PROXY = proxyCfg.noProxy || DEFAULT_NO_PROXY;
-    env.no_proxy = env.NO_PROXY;
-    return {
-      env,
-      proxyActive: true,
-      effectiveMode,
-      proxyDetail: `强制代理 (Shell: ${proxyCfg.shellInit.trim()})`,
-      shellInitCommand: proxyCfg.shellInit.trim()
-    };
-  }
-
+  // effectiveMode === 'on' in URL mode
   if (!candidateUrl) {
     return {
       env: stripProxyEnv(mergedBase),
@@ -239,8 +311,10 @@ export function maskProxyCredentials(urlStr: string): string {
 }
 
 /**
- * Wraps a command safely in interactive/login zsh or bash ONLY when user chose `mode === 'shell'` (e.g. `proxy_on`).
- * Guards single-word function names with `type <fn> >/dev/null 2>&1` so moving across machines without `proxy_on` never fails!
+ * Wraps a command safely in interactive zsh/bash when `mode === 'shell'` (e.g. `proxy_on`).
+ * - Silences all stdout emitted by `.zshrc` or `proxy_on` itself (`>/dev/null 2>&1`)
+ * - Prints `SHELL_STDOUT_SENTINEL` right before `exec` so `cli-runner` ignores any interactive shell banner noise!
+ * - Guards single-word function names with `type <fn>` so moving across machines without `proxy_on` never fails!
  */
 export function buildShellWrappedSpawn(
   command: string,
@@ -250,11 +324,11 @@ export function buildShellWrappedSpawn(
   const shellBin = process.env.SHELL || '/bin/zsh';
   const trimmedHook = shellInitCommand.trim();
   const safeHook = /^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(trimmedHook)
-    ? `type ${trimmedHook} >/dev/null 2>&1 && ${trimmedHook} || true`
-    : trimmedHook;
+    ? `type ${trimmedHook} >/dev/null 2>&1 && ${trimmedHook} >/dev/null 2>&1 || true`
+    : `{ ${trimmedHook}; } >/dev/null 2>&1 || true`;
 
   const quotedCmd = [command, ...args].map(shellSingleQuote).join(' ');
-  const script = `${safeHook}; exec ${quotedCmd}`;
+  const script = `${safeHook}; printf "${SHELL_STDOUT_SENTINEL}\\n"; exec ${quotedCmd}`;
   return {
     file: shellBin,
     args: ['-ic', script]

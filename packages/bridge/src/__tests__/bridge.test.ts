@@ -63,11 +63,12 @@ describe('On-demand per-agent proxy isolation', () => {
     expect(offline.env.HTTP_PROXY).toBeUndefined();
   });
 
-  it('guards shell hook functions like proxy_on safely across machines', () => {
-    const wrapped = buildShellWrappedSpawn('agy', ['-p', '--mode', 'plan'], 'proxy_on');
+  it('guards shell hook functions like proxy_on safely across machines and silences stdout noise', () => {
+    const wrapped = buildShellWrappedSpawn('agy', ['--output-format=stream-json', '-p=hi'], 'proxy_on');
     expect(wrapped.args[0]).toBe('-ic');
-    expect(wrapped.args[1]).toContain('type proxy_on >/dev/null 2>&1 && proxy_on || true');
-    expect(wrapped.args[1]).toContain("exec 'agy' '-p' '--mode' 'plan'");
+    expect(wrapped.args[1]).toContain('type proxy_on >/dev/null 2>&1 && proxy_on >/dev/null 2>&1 || true');
+    expect(wrapped.args[1]).toContain('__PIN_AGENT_STREAM_START__');
+    expect(wrapped.args[1]).toContain("exec 'agy' '--output-format=stream-json' '-p=hi'");
   });
 });
 
@@ -83,7 +84,6 @@ describe('Multi-CLI invocation & stream parser', () => {
     );
     expect(agy.args).toEqual([
       '--output-format=stream-json',
-      '--mode=auto',
       '--disable-slash-commands',
       '--add-dir',
       '/repo/backend',

@@ -9,7 +9,11 @@ import {
   type DistillNoteRequest,
   type PinAgentConfig
 } from '@pin-agent/shared';
-import { buildShellWrappedSpawn, resolveProxyForAgent } from './proxy.js';
+import {
+  SHELL_STDOUT_SENTINEL,
+  buildShellWrappedSpawn,
+  resolveProxyForAgent
+} from './proxy.js';
 
 export interface BuiltCliInvocation {
   command: string;
@@ -73,13 +77,13 @@ export function buildCliInvocation(
   }
 
   // 1. Antigravity CLI (`agy`)
-  // IMPORTANT: In `agy`, `-p/--print` takes the prompt string directly (`-p=<prompt>`),
-  // so all flags (`--output-format=stream-json`, `--mode=auto`, `--add-dir`, `--resume`) MUST precede `-p=<prompt>`,
-  // and we use `--mode=auto` + `--disable-slash-commands` so `--mode=plan` doesn't trigger `/plan` blueprint expansion.
+  // IMPORTANT:
+  // - All flags MUST precede `-p=<prompt>`.
+  // - Omit `--mode=auto` because certain accounts warn "--mode auto is not available for this account".
+  // - Enforce read-only safety via contextual prompt instruction while keeping native default execution mode.
   if (cmdBase === 'agy' || id === 'agy') {
     const args: string[] = [
       '--output-format=stream-json',
-      '--mode=auto',
       '--disable-slash-commands'
     ];
     if (agent.model) args.push(`--model=${agent.model}`);
@@ -412,8 +416,15 @@ export async function runAgentChatStream(
     }
     child.stdin.end();
 
+    let sawShellSentinel = !proxyExec.shellInitCommand;
     const rl = readline.createInterface({ input: child.stdout });
     rl.on('line', (line) => {
+      if (!sawShellSentinel) {
+        if (line.includes(SHELL_STDOUT_SENTINEL)) {
+          sawShellSentinel = true;
+        }
+        return;
+      }
       const parsed = parseCliOutputLine(line, state);
       for (const ev of parsed) {
         onEvent(ev);

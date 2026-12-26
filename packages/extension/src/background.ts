@@ -151,6 +151,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           body: JSON.stringify(msg.payload || {})
         });
       }
+      case 'bridge:discover': {
+        return await bridgeFetch('/api/discover', {
+          method: 'POST',
+          body: JSON.stringify(msg.payload || {})
+        });
+      }
       case 'bridge:distill': {
         return await bridgeFetch('/api/distill', {
           method: 'POST',

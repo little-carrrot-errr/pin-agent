@@ -20,8 +20,14 @@ import {
   saveConfig
 } from './config-store.js';
 import { distillConversationToNote, runAgentChatStream } from './cli-runner.js';
+import { applyDiscoveryToConfig, discoverLocalEnvironment } from './discover.js';
 import { saveStickyNoteToHtmlFile } from './html-patcher.js';
-import { parseHostPortFromProxyUrl, probeTcpPort } from './proxy.js';
+import {
+  inspectShellProxyHook,
+  maskProxyCredentials,
+  parseHostPortFromProxyUrl,
+  probeTcpPort
+} from './proxy.js';
 
 export interface BridgeServerHandle {
   server: http.Server;
@@ -172,14 +178,74 @@ export async function startBridgeServer(opts?: {
         return;
       }
 
+      // POST /api/discover (auto-detect installed CLIs, shell proxy_on, local proxy ports, and git repos)
+      if (req.method === 'POST' && url.pathname === '/api/discover') {
+        const body = await readJsonBody<{ apply?: boolean }>(req);
+        const report = await discoverLocalEnvironment();
+        let config = await loadConfig();
+        if (body.apply) {
+          config = applyDiscoveryToConfig(config, report);
+          await saveConfig(config);
+        }
+        const detectedAgents = await detectInstalledAgents(config.agents);
+        sendJson(res, 200, { ok: true, report, config, detectedAgents });
+        return;
+      }
+
       // POST /api/proxy/test
       if (req.method === 'POST' && url.pathname === '/api/proxy/test') {
         const body = await readJsonBody<{
+          mode?: 'url' | 'shell';
+          shellInit?: string;
           httpProxy?: string;
           socksProxy?: string;
           probeTimeoutMs?: number;
         }>(req);
         const config = await loadConfig();
+        const mode = body.mode || config.proxy.mode;
+        const shellInit = (body.shellInit ?? config.proxy.shellInit ?? '').trim();
+
+        if (mode === 'shell' && shellInit) {
+          const hookInfo = await inspectShellProxyHook(shellInit);
+          if (!hookInfo.exists) {
+            sendJson(res, 200, {
+              ok: true,
+              alive: false,
+              detail: `当前 Shell 中未找到 ${shellInit} 函数或命令`
+            });
+            return;
+          }
+          if (!hookInfo.exportedUrl) {
+            sendJson(res, 200, {
+              ok: true,
+              alive: true,
+              detail: `Shell 钩子 ${shellInit} 存在（未解析出显式 HTTP_PROXY URL）`
+            });
+            return;
+          }
+          const hp = parseHostPortFromProxyUrl(hookInfo.exportedUrl);
+          if (!hp) {
+            sendJson(res, 200, {
+              ok: true,
+              alive: true,
+              detail: `Shell 钩子 ${shellInit} 已导出 ${maskProxyCredentials(hookInfo.exportedUrl)}`
+            });
+            return;
+          }
+          const probe = await probeTcpPort(hp.host, hp.port, body.probeTimeoutMs || 1000);
+          sendJson(res, 200, {
+            ok: true,
+            alive: probe.alive,
+            host: hp.host,
+            port: hp.port,
+            latencyMs: probe.latencyMs,
+            detail: probe.alive
+              ? `Shell 钩子 ${shellInit} 连通成功 -> ${maskProxyCredentials(hookInfo.exportedUrl)} (${probe.latencyMs}ms)`
+              : `Shell 钩子 ${shellInit} 指向 ${hp.host}:${hp.port} 但端口未响应 (${probe.error || 'offline'})`
+          });
+          return;
+        }
+
         const proxyUrl = (
           body.httpProxy ??
           body.socksProxy ??

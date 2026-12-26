@@ -437,7 +437,10 @@
             <h2>本地守护桥 (Local Bridge)</h2>
             <p>仅绑定回环地址 <code class="inline">127.0.0.1</code> 并校验扩展身份。终端启动命令：<code class="inline">pnpm start:bridge</code></p>
           </div>
-          <button id="btnReconnect" class="btn" type="button">重新同步</button>
+          <div style="display:flex;gap:8px;">
+            <button id="btnAutoDiscover" class="btn solid" type="button">自动探测本机环境</button>
+            <button id="btnReconnect" class="btn" type="button">重新同步</button>
+          </div>
         </div>
         <div class="section-body">
           <div class="grid-2">

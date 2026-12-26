@@ -17,6 +17,7 @@ const bridgeLabel = document.getElementById('bridgeLabel') as HTMLSpanElement;
 const configPathHint = document.getElementById('configPathHint') as HTMLDivElement;
 const bridgeUrlInput = document.getElementById('bridgeUrl') as HTMLInputElement;
 const bridgeTokenInput = document.getElementById('bridgeToken') as HTMLInputElement;
+const btnAutoDiscover = document.getElementById('btnAutoDiscover') as HTMLButtonElement;
 const btnReconnect = document.getElementById('btnReconnect') as HTMLButtonElement;
 const btnToggleTheme = document.getElementById('btnToggleTheme') as HTMLButtonElement;
 
@@ -305,6 +306,33 @@ btnAddWorkspace.addEventListener('click', () => {
   renderWorkspaces();
 });
 
+btnAutoDiscover?.addEventListener('click', async () => {
+  btnAutoDiscover.disabled = true;
+  btnAutoDiscover.textContent = '正在扫描 CLI 与代理...';
+  const res = await chrome.runtime.sendMessage({
+    type: 'bridge:discover',
+    payload: { apply: true }
+  });
+  btnAutoDiscover.disabled = false;
+  btnAutoDiscover.textContent = '自动探测本机环境';
+
+  if (res?.ok && res.config) {
+    currentConfig = res.config;
+    detectedMap = new Map(
+      (res.detectedAgents || []).map((a: any) => [
+        a.id,
+        { installed: Boolean(a.installed), resolvedPath: a.resolvedPath }
+      ])
+    );
+    renderForm();
+    saveMsg.textContent = '已自动识别本机 CLI、proxy_on 策略与代码仓库';
+    saveMsg.style.color = 'var(--emerald)';
+  } else {
+    saveMsg.textContent = `自动探测失败: ${res?.error || '请确认 Bridge 已启动'}`;
+    saveMsg.style.color = 'var(--rose)';
+  }
+});
+
 btnReconnect.addEventListener('click', async () => {
   await chrome.storage.local.set({
     bridgeUrl: bridgeUrlInput.value.trim() || 'http://127.0.0.1:17321',
@@ -315,11 +343,13 @@ btnReconnect.addEventListener('click', async () => {
 
 btnTestProxy.addEventListener('click', async () => {
   proxyTestResult.style.display = 'block';
-  proxyTestResult.textContent = '正在探测本地代理端口...';
+  proxyTestResult.textContent = '正在探测代理连通性...';
   proxyTestResult.style.color = 'var(--ink-2)';
   const res = await chrome.runtime.sendMessage({
     type: 'bridge:testProxy',
     payload: {
+      mode: proxyModeSelect.value,
+      shellInit: shellInitInput.value.trim(),
       httpProxy: httpProxyInput.value.trim(),
       socksProxy: socksProxyInput.value.trim()
     }

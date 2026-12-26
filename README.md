@@ -48,7 +48,17 @@ pin-agent/
 
 ---
 
-## 🚀 Quick Start
+## 🤖 One-Prompt Agent Setup (Recommended)
+
+Using **Antigravity (`agy`)**, **Claude Code (`claude`)**, **OpenCode**, **Cursor**, or **Codex**? Just paste this single prompt into your coding agent—it will read [`AGENTS.md`](./AGENTS.md), auto-discover your installed CLIs, shell `proxy_on` / local proxy ports, and git repositories, run a live end-to-end verification test, and start the daemon for you:
+
+```text
+Clone https://github.com/little-carrrot-errr/pin-agent, read AGENTS.md, auto-discover my local CLI agents and per-CLI proxy setup, run end-to-end verification, and start the PinAgent bridge daemon.
+```
+
+---
+
+## 🚀 Manual Quick Start
 
 ### 1. Build & Start the Local Bridge
 

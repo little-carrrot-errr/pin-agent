@@ -38,7 +38,19 @@
 
 ---
 
-## 🚀 快速上手
+## 🤖 一句话交给你的 AI Agent 自动拉取并配置（强烈推荐）
+
+现在大家都直接用自己的终端 Agent 拉项目配环境——本仓库根目录内置了专为 Agent 编写的自动化配置与验收手册 [`AGENTS.md`](./AGENTS.md)（及 [`CLAUDE.md`](./CLAUDE.md)）。直接把下面这句话发给你常用的 `agy` / `Claude Code` / `OpenCode` / `Cursor`：
+
+```text
+帮我拉取 https://github.com/little-carrrot-errr/pin-agent ，严格按照仓库里的 AGENTS.md 自动扫描发现我本机安装的 CLI Agent、每个 CLI 的代理/proxy_on 需求与本地代码仓库，跑通端到端 verify 自检后启动后台守护桥。
+```
+
+你的 Agent 会自动执行 `discover` → 按每个 CLI 是否走内网网关/海外接口配置独立代理隔离 → `verify` 真实回合自检 → 启动后台 Bridge，全程零手工排障。
+
+---
+
+## 🚀 手动快速上手
 
 ### 第一步：安装构建并启动本地守护桥 (Local Bridge)
 
