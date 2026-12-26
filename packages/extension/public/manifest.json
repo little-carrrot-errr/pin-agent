@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PinAgent",
-  "version": "0.3.0",
+  "version": "0.3.2",
   "description": "Select text on any local HTML page, chat with persistent local CLI agents in Chrome's native Side Panel, and pin self-contained sticky notes.",
   "permissions": [
     "storage",

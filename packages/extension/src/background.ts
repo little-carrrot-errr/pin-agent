@@ -50,7 +50,31 @@ function registerContextMenus(): void {
   });
 }
 
-chrome.runtime.onInstalled.addListener(() => registerContextMenus());
+async function reinjectOpenHtmlTabs(): Promise<void> {
+  try {
+    const tabs = await chrome.tabs.query({});
+    for (const tab of tabs) {
+      const url = tab.url || '';
+      if (!tab.id) continue;
+      const isTarget =
+        (url.startsWith('file://') && /\.x?html?(?:[#?].*)?$/i.test(url)) ||
+        url.startsWith('http://localhost') ||
+        url.startsWith('http://127.0.0.1');
+      if (isTarget) {
+        chrome.scripting
+          .executeScript({ target: { tabId: tab.id }, files: ['content.js'] })
+          .catch(() => {});
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  registerContextMenus();
+  void reinjectOpenHtmlTabs();
+});
 chrome.runtime.onStartup?.addListener(() => registerContextMenus());
 registerContextMenus();
 

@@ -7,21 +7,37 @@ import {
 import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
 
 /**
- * Orca-inspired In-Page Bridge:
- * 1. Zero overlay drawer covering the page — chat lives in Chrome's native Right Side Panel (true browser split-pane).
- * 2. Minimal monochrome glass selection popover (`Ask` + `Pin`) on text highlight.
- * 3. Orca-style "Block Picker Mode" (`pin-agent:start-picker`): hover any paragraph/list-item/code-block
- *    with a crisp precision frame and click once to send it straight into the Side Panel as a context chip!
- * 4. Hot-mounts saved sticky notes directly into the live DOM with zero page reload.
+ * Orca-inspired In-Page Bridge (Reload-Safe):
+ * - Uses an `AbortController` lifecycle tied to the current `chrome.runtime.id` session.
+ * - Whenever the extension is reloaded in `chrome://extensions`, the old content script
+ *   detects `!chrome.runtime?.id`, cleanly aborts all old DOM listeners without throwing
+ *   `Extension context invalidated`, and allows the freshly auto-injected `content.js` to take over!
  */
 (function initPinAgentContentScript() {
-  if ((window as any).__PIN_AGENT_CONTENT_LOADED__) return;
   if (document.contentType && !document.contentType.includes('html')) return;
-  (window as any).__PIN_AGENT_CONTENT_LOADED__ = true;
 
-  // Clean up any orphaned Shadow DOM host left over from before an extension reload
+  const currentExtSessionKey = (() => {
+    try {
+      return chrome?.runtime?.id || '';
+    } catch {
+      return '';
+    }
+  })();
+  if (!currentExtSessionKey) return;
+
+  // Tear down any previous content-script instance on this page before mounting fresh listeners
+  if (typeof (window as any).__PIN_AGENT_TEARDOWN__ === 'function') {
+    try {
+      (window as any).__PIN_AGENT_TEARDOWN__();
+    } catch {
+      // ignore
+    }
+  }
+
+  const lifecycleAbort = new AbortController();
+  const { signal } = lifecycleAbort;
+
   document.getElementById('pin-agent-ext-host')?.remove();
-
   document.documentElement.dataset.pinAgentExt = 'active';
 
   if (!document.getElementById(PIN_AGENT_STYLE_ID)) {
@@ -49,6 +65,38 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
   host.style.all = 'initial';
   document.documentElement.appendChild(host);
   const shadow = host.attachShadow({ mode: 'open' });
+
+  function teardownSelf(): void {
+    if (signal.aborted) return;
+    lifecycleAbort.abort();
+    document.body.style.cursor = '';
+    host.remove();
+  }
+  (window as any).__PIN_AGENT_TEARDOWN__ = teardownSelf;
+
+  function isContextValid(): boolean {
+    try {
+      if (Boolean(chrome?.runtime?.id)) return true;
+    } catch {
+      // invalidated
+    }
+    teardownSelf();
+    return false;
+  }
+
+  async function safeRuntimeSend(payload: unknown): Promise<any> {
+    if (!isContextValid()) return null;
+    try {
+      return await chrome.runtime.sendMessage(payload);
+    } catch (err: any) {
+      const msg = String(err?.message || err || '');
+      if (msg.includes('Extension context invalidated') || !isContextValid()) {
+        teardownSelf();
+        return null;
+      }
+      return null;
+    }
+  }
 
   shadow.innerHTML = `
     <style>
@@ -181,7 +229,6 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
     }, 2500);
   }
 
-  // --- Orca-style Element / Paragraph Picker Mode ---
   function setPickerMode(enabled: boolean): void {
     pickerActive = enabled;
     pickerHud.style.display = enabled ? 'inline-flex' : 'none';
@@ -195,18 +242,24 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
     }
   }
 
-  btnCancelPicker.addEventListener('click', () => setPickerMode(false));
+  btnCancelPicker.addEventListener('click', () => setPickerMode(false), { signal });
 
-  document.addEventListener('keydown', (e) => {
-    if (pickerActive && e.key === 'Escape') {
-      setPickerMode(false);
-    }
-  });
+  document.addEventListener(
+    'keydown',
+    (e) => {
+      if (!isContextValid()) return;
+      if (pickerActive && e.key === 'Escape') {
+        setPickerMode(false);
+      }
+    },
+    { signal }
+  );
 
   document.addEventListener(
     'mousemove',
     (e) => {
       if (!pickerActive) return;
+      if (!isContextValid()) return;
       if (e.composedPath().includes(host)) return;
       const target = e.target as HTMLElement | null;
       if (!target) return;
@@ -227,13 +280,14 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
       pickerTag.textContent = `<${candidate.tagName.toLowerCase()}> 点击拾取`;
       pickerFrame.style.display = 'block';
     },
-    true
+    { capture: true, signal }
   );
 
   document.addEventListener(
     'click',
     (e) => {
       if (!pickerActive) return;
+      if (!isContextValid()) return;
       if (e.composedPath().includes(host)) return;
       e.preventDefault();
       e.stopPropagation();
@@ -257,97 +311,111 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
               blockHint: hoveredBlock.tagName.toLowerCase()
             } satisfies TextQuoteAnchor
           };
-          chrome.runtime
-            .sendMessage({
-              type: 'ext:syncSelectionPassive',
-              context: pendingContextPayload
-            })
-            .catch(() => {});
+          void safeRuntimeSend({
+            type: 'ext:syncSelectionPassive',
+            context: pendingContextPayload
+          });
           showToast('已拾取段落至右侧边栏');
         }
       }
       setPickerMode(false);
     },
-    true
+    { capture: true, signal }
   );
 
-  // --- Text Selection Capture ---
-  document.addEventListener('mouseup', (e) => {
-    if (pickerActive || e.composedPath().includes(host)) return;
-    setTimeout(() => {
-      const sel = window.getSelection();
-      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
-        selPopover.style.display = 'none';
-        return;
-      }
-      const text = sel.toString().replace(/\s+/g, ' ').trim();
-      if (text.length < 2 || text.length > 1800) {
-        selPopover.style.display = 'none';
-        return;
-      }
+  document.addEventListener(
+    'mouseup',
+    (e) => {
+      if (pickerActive || e.composedPath().includes(host)) return;
+      if (!isContextValid()) return;
+      setTimeout(() => {
+        if (!isContextValid()) return;
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+          selPopover.style.display = 'none';
+          return;
+        }
+        const text = sel.toString().replace(/\s+/g, ' ').trim();
+        if (text.length < 2 || text.length > 1800) {
+          selPopover.style.display = 'none';
+          return;
+        }
 
-      const range = sel.getRangeAt(0);
-      const containerEl =
-        (range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
-          ? (range.commonAncestorContainer as Element)
-          : range.commonAncestorContainer.parentElement) || document.body;
+        const range = sel.getRangeAt(0);
+        const containerEl =
+          (range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+            ? (range.commonAncestorContainer as Element)
+            : range.commonAncestorContainer.parentElement) || document.body;
 
-      if (containerEl.closest('#pin-agent-dock, .sticky-note-head, .pa-sticky-actions')) {
-        selPopover.style.display = 'none';
-        return;
-      }
+        if (containerEl.closest('#pin-agent-dock, .sticky-note-head, .pa-sticky-actions')) {
+          selPopover.style.display = 'none';
+          return;
+        }
 
-      const rect = range.getBoundingClientRect();
-      if (rect.width === 0 && rect.height === 0) return;
+        const rect = range.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return;
 
-      const anchor = buildTextQuoteAnchor(range, text);
-      const block =
-        containerEl.closest('li, p, .qa-layer, blockquote, td, section, article') || containerEl;
-      const heading = findNearestHeading(block);
+        const anchor = buildTextQuoteAnchor(range, text);
+        const block =
+          containerEl.closest(
+            'li, p, .qa-layer, .pillar-best, blockquote, td, section, article'
+          ) || containerEl;
+        const heading = findNearestHeading(block);
 
-      pendingRange = range.cloneRange();
-      pendingContextPayload = {
-        fileUrl: location.href,
-        pageTitle: document.title,
-        sectionHeading: heading,
-        surroundingText: (block.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 600),
-        anchor,
-        followup: undefined
-      };
+        pendingRange = range.cloneRange();
+        pendingContextPayload = {
+          fileUrl: location.href,
+          pageTitle: document.title,
+          sectionHeading: heading,
+          surroundingText: (block.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 600),
+          anchor,
+          followup: undefined
+        };
 
-      // Live-sync into Side Panel immediately if open!
-      chrome.runtime
-        .sendMessage({
+        void safeRuntimeSend({
           type: 'ext:syncSelectionPassive',
           context: pendingContextPayload
-        })
-        .catch(() => {});
+        });
 
-      const top = Math.max(8, rect.top - 36);
-      const left = Math.min(window.innerWidth - 140, Math.max(8, rect.left + rect.width / 2 - 58));
-      selPopover.style.top = `${top}px`;
-      selPopover.style.left = `${left}px`;
-      selPopover.style.display = 'inline-flex';
-    }, 15);
-  });
+        const top = Math.max(8, rect.top - 36);
+        const left = Math.min(
+          window.innerWidth - 140,
+          Math.max(8, rect.left + rect.width / 2 - 58)
+        );
+        selPopover.style.top = `${top}px`;
+        selPopover.style.left = `${left}px`;
+        selPopover.style.display = 'inline-flex';
+      }, 15);
+    },
+    { signal }
+  );
 
-  document.addEventListener('mousedown', (e) => {
-    if (!e.composedPath().includes(host)) {
+  document.addEventListener(
+    'mousedown',
+    (e) => {
+      if (!isContextValid()) return;
+      if (!e.composedPath().includes(host)) {
+        selPopover.style.display = 'none';
+      }
+    },
+    { signal }
+  );
+
+  selPopover.addEventListener(
+    'click',
+    (e) => {
+      e.preventDefault();
+      e.stopPropagation();
       selPopover.style.display = 'none';
-    }
-  });
+      if (!pendingContextPayload) return;
 
-  selPopover.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    selPopover.style.display = 'none';
-    if (!pendingContextPayload) return;
-
-    chrome.runtime.sendMessage({
-      type: 'ext:openSidePanelWithContext',
-      context: pendingContextPayload
-    });
-  });
+      void safeRuntimeSend({
+        type: 'ext:openSidePanelWithContext',
+        context: pendingContextPayload
+      });
+    },
+    { signal }
+  );
 
   function buildTextQuoteAnchor(range: Range, exactNormalized: string): TextQuoteAnchor {
     const el =
@@ -386,82 +454,98 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
     return h?.textContent?.replace(/\s+/g, ' ').trim() || '';
   }
 
-  // Bidirectional events from existing sticky notes on the HTML page
-  document.addEventListener('pin-agent:followup', (e: any) => {
-    const detail = e.detail || {};
-    const noteEl = detail.noteId ? document.getElementById(detail.noteId) : null;
-    const noteTitle =
-      noteEl?.querySelector('.sticky-note-title')?.textContent?.trim() || detail.noteId;
+  document.addEventListener(
+    'pin-agent:followup',
+    (e: any) => {
+      if (!isContextValid()) return;
+      const detail = e.detail || {};
+      const noteEl = detail.noteId ? document.getElementById(detail.noteId) : null;
+      const noteTitle =
+        noteEl?.querySelector('.sticky-note-title')?.textContent?.trim() || detail.noteId;
 
-    chrome.runtime.sendMessage({
-      type: 'ext:openSidePanelWithContext',
-      context: {
-        fileUrl: location.href,
-        pageTitle: document.title,
-        followup: {
-          noteId: detail.noteId,
-          agentId: detail.agentId,
-          sessionId: detail.sessionId,
-          repoAlias: detail.repoAlias,
-          noteTitle
+      void safeRuntimeSend({
+        type: 'ext:openSidePanelWithContext',
+        context: {
+          fileUrl: location.href,
+          pageTitle: document.title,
+          followup: {
+            noteId: detail.noteId,
+            agentId: detail.agentId,
+            sessionId: detail.sessionId,
+            repoAlias: detail.repoAlias,
+            noteTitle
+          }
         }
-      }
-    });
-  });
-
-  document.addEventListener('pin-agent:delete', async (e: any) => {
-    const noteId = e.detail?.noteId;
-    if (!noteId) return;
-    if (!confirm('确定要从本地 HTML 文件中移除这张便签吗？（自动保留 .pin-backup 备份）')) {
-      return;
-    }
-    const res = await chrome.runtime.sendMessage({
-      type: 'bridge:saveHtml',
-      payload: {
-        filePath: location.href,
-        mode: 'delete',
-        note: {
-          id: noteId,
-          badgeTitle: '',
-          cardTitle: '',
-          bodyHtml: '',
-          anchor: { exact: '', prefix: '', suffix: '' },
-          agentId: '',
-          createdAt: '',
-          updatedAt: ''
-        }
-      }
-    });
-    if (res?.ok) {
-      document.getElementById(noteId)?.remove();
-      document.querySelectorAll(`button[data-note="${noteId}"]`).forEach((b) => b.remove());
-      document.querySelectorAll(`mark.pa-highlight[data-note="${noteId}"]`).forEach((m) => {
-        m.replaceWith(...Array.from(m.childNodes));
       });
-      if (typeof (window as any).__PIN_AGENT_REFRESH__ === 'function') {
-        (window as any).__PIN_AGENT_REFRESH__();
-      }
-      showToast('已从本地 HTML 移除该便签');
-    } else {
-      showToast(`移除失败: ${res?.error || 'unknown'}`);
-    }
-  });
+    },
+    { signal }
+  );
 
-  document.addEventListener('pin-agent:open-source', async (e: any) => {
-    const { source, repoAlias } = e.detail || {};
-    if (!source) return;
-    const res = await chrome.runtime.sendMessage({
-      type: 'bridge:openIde',
-      payload: { source, repoAlias }
-    });
-    if (res?.ok) {
-      showToast(`已在 ${res.ide} 打开 ${source}`);
-    } else {
-      showToast(`打开源码提示: ${res?.error || '请先在设置页关联仓库'}`);
-    }
-  });
+  document.addEventListener(
+    'pin-agent:delete',
+    async (e: any) => {
+      if (!isContextValid()) return;
+      const noteId = e.detail?.noteId;
+      if (!noteId) return;
+      if (!confirm('确定要从本地 HTML 文件中移除这张便签吗？（自动保留 .pin-backup 备份）')) {
+        return;
+      }
+      const res = await safeRuntimeSend({
+        type: 'bridge:saveHtml',
+        payload: {
+          filePath: location.href,
+          mode: 'delete',
+          note: {
+            id: noteId,
+            badgeTitle: '',
+            cardTitle: '',
+            bodyHtml: '',
+            anchor: { exact: '', prefix: '', suffix: '' },
+            agentId: '',
+            createdAt: '',
+            updatedAt: ''
+          }
+        }
+      });
+      if (res?.ok) {
+        document.getElementById(noteId)?.remove();
+        document.querySelectorAll(`button[data-note="${noteId}"]`).forEach((b) => b.remove());
+        document.querySelectorAll(`mark.pa-highlight[data-note="${noteId}"]`).forEach((m) => {
+          m.replaceWith(...Array.from(m.childNodes));
+        });
+        if (typeof (window as any).__PIN_AGENT_REFRESH__ === 'function') {
+          (window as any).__PIN_AGENT_REFRESH__();
+        }
+        showToast('已从本地 HTML 移除该便签');
+      } else if (res) {
+        showToast(`移除失败: ${res?.error || 'unknown'}`);
+      }
+    },
+    { signal }
+  );
+
+  document.addEventListener(
+    'pin-agent:open-source',
+    async (e: any) => {
+      if (!isContextValid()) return;
+      const { source, repoAlias } = e.detail || {};
+      if (!source) return;
+      const res = await safeRuntimeSend({
+        type: 'bridge:openIde',
+        payload: { source, repoAlias }
+      });
+      if (res?.ok) {
+        showToast(`已在 ${res.ide} 打开 ${source}`);
+      } else if (res) {
+        showToast(`打开源码提示: ${res?.error || '请先在设置页关联仓库'}`);
+      }
+    },
+    { signal }
+  );
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (signal.aborted || !isContextValid()) return false;
+
     if (msg?.type === 'pin-agent:ping') {
       sendResponse({ ok: true });
       return false;
@@ -479,8 +563,9 @@ import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
               ? (range.commonAncestorContainer as Element)
               : range.commonAncestorContainer.parentElement) || document.body;
           const block =
-            containerEl.closest('li, p, .qa-layer, .pillar-best, blockquote, td, section, article') ||
-            containerEl;
+            containerEl.closest(
+              'li, p, .qa-layer, .pillar-best, blockquote, td, section, article'
+            ) || containerEl;
           pendingContextPayload = {
             fileUrl: location.href,
             pageTitle: document.title,
