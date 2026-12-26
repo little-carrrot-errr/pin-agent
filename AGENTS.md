@@ -11,7 +11,7 @@ Never hand an untested setup to the user:
 1. Auto-discover which CLI agents and proxy mechanisms exist on the user's machine.
 2. Configure **per-CLI proxy isolation** accurately (some CLIs require a proxy or `proxy_on` shell hook, while others use domestic/intranet gateways that **break** if proxied).
 3. Run `node packages/bridge/dist/cli.js verify` to execute a real end-to-end regression check (HTML surgical patcher + Bridge auth + live CLI streaming turn).
-4. Start (or restart) the Bridge daemon on `127.0.0.1:17321` and verify `GET http://127.0.0.1:17321/api/health` returns `200 OK`.
+4. Start (or install as a persistent OS service via `node packages/bridge/dist/cli.js service install` on macOS) the Bridge daemon on `127.0.0.1:17321` and verify `GET http://127.0.0.1:17321/api/health` returns `200 OK` (note: `service restart` automatically waits for `inFlightStreams === 0` so active user chat turns are never interrupted).
 
 ---
 

@@ -112,11 +112,24 @@ export interface PinAgentConfig {
   templates: DistillTemplate[];
 }
 
+export interface ChatImageAttachment {
+  /** Display filename or label, e.g. '网页框选截图 1.png' or 'clipboard.png' */
+  name?: string;
+  /** Allowed image MIME types: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' */
+  mimeType: string;
+  /** Raw base64 string OR full `data:image/...;base64,...` Data URL */
+  dataBase64: string;
+  width?: number;
+  height?: number;
+}
+
 export interface ChatTurnRequest {
   /** Unique chat dialog ID in the Side Panel so Bridge keeps ONE persistent CLI process alive across turns */
   dialogId?: string;
   agentId: string;
   prompt: string;
+  /** Attached screenshots / images (pasted via Cmd+V, cropped from the HTML page, or uploaded/dropped) */
+  images?: ChatImageAttachment[];
   /** Optional session override: 'off' | 'on' | 'auto' | 'custom' from drawer capsule toggle */
   proxyOverride?: AgentProxyMode;
   readOnly?: boolean;

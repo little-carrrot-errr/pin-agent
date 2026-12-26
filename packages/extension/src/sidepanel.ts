@@ -1,5 +1,6 @@
 import type {
   AgentProxyMode,
+  ChatImageAttachment,
   ChatStreamEvent,
   ChatTurnRequest,
   DistilledNoteDraft,
@@ -8,7 +9,16 @@ import type {
   StickyNotePayload,
   TextQuoteAnchor
 } from '@pin-agent/shared';
-import type { ActivePageSelectionContext } from './background.js';
+import type { ActivePageSelectionContext, CapturedScreenshotPayload } from './background.js';
+
+interface StagedImageItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+  width?: number;
+  height?: number;
+}
 
 interface TraceStep {
   kind: 'status' | 'tool';
@@ -20,7 +30,9 @@ interface TraceStep {
 interface TurnItem {
   role: 'user' | 'assistant';
   questionForTurn?: string;
+  retryPayload?: ChatTurnRequest;
   attachedExcerpt?: string;
+  attachedImages?: StagedImageItem[];
   text: string;
   thoughts: string;
   steps: TraceStep[];
@@ -35,6 +47,7 @@ const connDot = document.getElementById('connDot') as HTMLSpanElement;
 const connText = document.getElementById('connText') as HTMLSpanElement;
 
 const btnPicker = document.getElementById('btnPicker') as HTMLButtonElement;
+const btnTopShot = document.getElementById('btnTopShot') as HTMLButtonElement;
 const btnNewChat = document.getElementById('btnNewChat') as HTMLButtonElement;
 const btnTheme = document.getElementById('btnTheme') as HTMLButtonElement;
 const btnSettings = document.getElementById('btnSettings') as HTMLButtonElement;
@@ -43,8 +56,10 @@ const chatView = document.getElementById('chatView') as HTMLElement;
 const logView = document.getElementById('logView') as HTMLElement;
 const menuPopover = document.getElementById('menuPopover') as HTMLDivElement;
 
+const composerBox = document.querySelector('.composer') as HTMLDivElement;
 const chipsTray = document.getElementById('chipsTray') as HTMLDivElement;
 const promptInput = document.getElementById('promptInput') as HTMLTextAreaElement;
+const imgFileInput = document.getElementById('imgFileInput') as HTMLInputElement;
 
 const trigAgent = document.getElementById('trigAgent') as HTMLButtonElement;
 const lblAgent = document.getElementById('lblAgent') as HTMLSpanElement;
@@ -54,7 +69,12 @@ const trigRepo = document.getElementById('trigRepo') as HTMLButtonElement;
 const lblRepo = document.getElementById('lblRepo') as HTMLSpanElement;
 const trigLock = document.getElementById('trigLock') as HTMLButtonElement;
 const lblLock = document.getElementById('lblLock') as HTMLSpanElement;
+const btnCropShot = document.getElementById('btnCropShot') as HTMLButtonElement;
+const btnUploadImg = document.getElementById('btnUploadImg') as HTMLButtonElement;
 const btnSend = document.getElementById('btnSend') as HTMLButtonElement;
+
+const imgLightbox = document.getElementById('imgLightbox') as HTMLDivElement;
+const imgLightboxPreview = document.getElementById('imgLightboxPreview') as HTMLImageElement;
 
 const sheetMask = document.getElementById('sheetMask') as HTMLDivElement;
 const btnCloseSheet = document.getElementById('btnCloseSheet') as HTMLButtonElement;
@@ -91,6 +111,11 @@ let targetPageTitle = '';
 let targetSectionHeading = '';
 let targetSurroundingText = '';
 let activeAnchor: TextQuoteAnchor | null = null;
+/** Fallback anchor automatically inferred from the center of a screenshotted region on the page */
+let lastInferredCropAnchor: TextQuoteAnchor | null = null;
+let stagedImages: StagedImageItem[] = [];
+
+const MAX_STAGED_IMAGES = 4;
 
 let turns: TurnItem[] = [];
 let cliLogs: { cls: string; text: string }[] = [];
@@ -118,6 +143,22 @@ async function init(): Promise<void> {
   const ctxRes = await chrome.runtime.sendMessage({ type: 'ext:getLatestContext' });
   if (ctxRes?.ok && ctxRes.context) {
     applyIncomingContext(ctxRes.context as ActivePageSelectionContext);
+  }
+
+  const queuedShots = await chrome.runtime
+    .sendMessage({ type: 'ext:drainPendingScreenshots' })
+    .catch(() => null);
+  if (Array.isArray(queuedShots?.screenshots)) {
+    for (const shot of queuedShots.screenshots as CapturedScreenshotPayload[]) {
+      addStagedImage({
+        id: shot.id,
+        name: shot.name,
+        mimeType: shot.mimeType,
+        dataUrl: shot.dataUrl,
+        width: shot.width,
+        height: shot.height
+      });
+    }
   }
 
   renderAll();
@@ -430,6 +471,199 @@ btnPicker.addEventListener('click', async () => {
   }
 
   btnPicker.classList.toggle('active', Boolean(res?.active));
+  if (res?.active) {
+    btnTopShot.classList.remove('active');
+    btnCropShot.classList.remove('active');
+  }
+});
+
+async function triggerPageScreenshotCrop(): Promise<void> {
+  await syncActiveTab(true);
+  if (!targetTabId) return;
+
+  const ensureRes = await chrome.runtime
+    .sendMessage({ type: 'ext:ensureContentScript', tabId: targetTabId })
+    .catch(() => null);
+
+  const res = await chrome.tabs
+    .sendMessage(targetTabId, { type: 'pin-agent:start-screenshot-crop' })
+    .catch(() => null);
+
+  if (!res?.ok) {
+    if (targetFileUrl.startsWith('file://') && ensureRes?.fileAccessAllowed === false) {
+      alert(
+        '首次在本地 file:// 页面框选截图，请在扩展详情页开启「允许访问文件网址」，刷新网页即可使用（或直接按 Cmd+V 粘贴系统截图）。'
+      );
+      chrome.tabs.create({ url: `chrome://extensions/?id=${chrome.runtime.id}` });
+    } else {
+      alert('当前标签页暂不支持网页内框选蒙层（如 chrome:// 内部页），你可以直接按 Cmd+V / Ctrl+V 粘贴系统剪贴板截图。');
+    }
+    return;
+  }
+
+  const active = Boolean(res?.active);
+  btnTopShot.classList.toggle('active', active);
+  btnCropShot.classList.toggle('active', active);
+  if (active) btnPicker.classList.remove('active');
+}
+
+btnTopShot.addEventListener('click', () => void triggerPageScreenshotCrop());
+btnCropShot.addEventListener('click', () => void triggerPageScreenshotCrop());
+
+btnUploadImg.addEventListener('click', () => {
+  imgFileInput.value = '';
+  imgFileInput.click();
+});
+
+imgFileInput.addEventListener('change', () => {
+  const files = Array.from(imgFileInput.files || []);
+  void ingestImageFiles(files);
+});
+
+function openImageLightbox(dataUrl: string): void {
+  imgLightboxPreview.src = dataUrl;
+  imgLightbox.classList.add('open');
+}
+
+imgLightbox.addEventListener('click', () => {
+  imgLightbox.classList.remove('open');
+  imgLightboxPreview.removeAttribute('src');
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && imgLightbox.classList.contains('open')) {
+    imgLightbox.classList.remove('open');
+    imgLightboxPreview.removeAttribute('src');
+  }
+});
+
+function addStagedImage(item: StagedImageItem): void {
+  if (stagedImages.some((existing) => existing.id === item.id)) return;
+  if (stagedImages.length >= MAX_STAGED_IMAGES) {
+    stagedImages.shift();
+  }
+  stagedImages.push(item);
+  btnTopShot.classList.remove('active');
+  btnCropShot.classList.remove('active');
+  renderChips();
+  promptInput.focus();
+}
+
+async function normalizeImageFileToStaged(file: File, labelFallback?: string): Promise<StagedImageItem | null> {
+  if (!file.type.startsWith('image/')) return null;
+
+  const rawDataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(reader.error || new Error('Failed to read image'));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('Invalid image data'));
+    el.src = rawDataUrl;
+  });
+
+  const maxEdge = 2000;
+  const w = img.naturalWidth || img.width;
+  const h = img.naturalHeight || img.height;
+
+  // Keep lossless original bytes if image is already compact and within 2000px
+  if (
+    Math.max(w, h) <= maxEdge &&
+    file.size <= 4 * 1024 * 1024 &&
+    /^image\/(png|jpeg|webp|gif)$/i.test(file.type)
+  ) {
+    return {
+      id: `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      name: file.name || labelFallback || `剪贴板截图 (${w}×${h}).png`,
+      mimeType: file.type.toLowerCase(),
+      dataUrl: rawDataUrl,
+      width: w,
+      height: h
+    };
+  }
+
+  const scale = Math.min(1, maxEdge / Math.max(w, h, 1));
+  const outW = Math.max(1, Math.round(w * scale));
+  const outH = Math.max(1, Math.round(h * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, outW, outH);
+
+  const outMime = file.type === 'image/jpeg' ? 'image/jpeg' : 'image/png';
+  const outDataUrl = canvas.toDataURL(outMime, 0.92);
+  return {
+    id: `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    name: file.name || labelFallback || `截图 (${outW}×${outH}).png`,
+    mimeType: outMime,
+    dataUrl: outDataUrl,
+    width: outW,
+    height: outH
+  };
+}
+
+async function ingestImageFiles(files: File[], labelFallback?: string): Promise<void> {
+  const imgFiles = files.filter((f) => f.type.startsWith('image/'));
+  if (imgFiles.length === 0) return;
+
+  for (const file of imgFiles.slice(0, MAX_STAGED_IMAGES)) {
+    try {
+      const normalized = await normalizeImageFileToStaged(file, labelFallback);
+      if (normalized) addStagedImage(normalized);
+    } catch (err: any) {
+      appendLog('err', `读取图片失败: ${err?.message || err}`);
+    }
+  }
+}
+
+// Global Paste Handler: press Cmd+V / Ctrl+V anywhere in Side Panel to paste clipboard screenshots!
+document.addEventListener('paste', (e: ClipboardEvent) => {
+  const items = Array.from(e.clipboardData?.items || []);
+  const imageFiles: File[] = [];
+  for (const item of items) {
+    if (item.type.startsWith('image/')) {
+      const f = item.getAsFile();
+      if (f) imageFiles.push(f);
+    }
+  }
+  if (imageFiles.length === 0) return;
+
+  const hasPlainText = Boolean(e.clipboardData?.getData('text/plain')?.trim());
+  if (!hasPlainText) {
+    e.preventDefault();
+  }
+  void ingestImageFiles(imageFiles, '剪贴板截图.png');
+});
+
+// Global Drag & Drop Image Handler on Side Panel
+document.addEventListener('dragover', (e) => {
+  if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+    e.preventDefault();
+    composerBox?.classList.add('drag-over');
+  }
+});
+
+document.addEventListener('dragleave', (e) => {
+  if (!e.relatedTarget) {
+    composerBox?.classList.remove('drag-over');
+  }
+});
+
+document.addEventListener('drop', (e) => {
+  composerBox?.classList.remove('drag-over');
+  const files = Array.from(e.dataTransfer?.files || []).filter((f) => f.type.startsWith('image/'));
+  if (files.length > 0) {
+    e.preventDefault();
+    void ingestImageFiles(files);
+  }
 });
 
 btnTheme.addEventListener('click', async () => {
@@ -445,6 +679,8 @@ btnSettings.addEventListener('click', () => {
 btnNewChat.addEventListener('click', () => {
   resetPersistentDialog();
   turns = [];
+  stagedImages = [];
+  lastInferredCropAnchor = null;
   editingNoteId = undefined;
   followupTitle = '';
   if (bridgeOnline) connText.textContent = '新对话';
@@ -456,11 +692,16 @@ btnNewChat.addEventListener('click', () => {
 // --- Context Sync from Left HTML Page & Right-Click Menu ---
 function applyIncomingContext(ctx: ActivePageSelectionContext): void {
   btnPicker.classList.remove('active');
+  btnTopShot.classList.remove('active');
+  btnCropShot.classList.remove('active');
   targetTabId = ctx.tabId || targetTabId;
   targetFileUrl = ctx.fileUrl || targetFileUrl;
   targetPageTitle = ctx.pageTitle || targetPageTitle;
-  targetSectionHeading = ctx.sectionHeading || '';
-  targetSurroundingText = ctx.surroundingText || '';
+  targetSectionHeading = ctx.sectionHeading || targetSectionHeading;
+  if (ctx.surroundingText) targetSurroundingText = ctx.surroundingText;
+  if (ctx.inferredAnchor?.exact) {
+    lastInferredCropAnchor = ctx.inferredAnchor;
+  }
 
   if (ctx.followup) {
     resetPersistentDialog();
@@ -490,35 +731,73 @@ function applyIncomingContext(ctx: ActivePageSelectionContext): void {
 
 function renderChips(): void {
   chipsTray.innerHTML = '';
-  if (!activeAnchor && !editingNoteId) {
+  if (!activeAnchor && !editingNoteId && stagedImages.length === 0) {
     chipsTray.classList.remove('visible');
     return;
   }
   chipsTray.classList.add('visible');
 
-  const chip = document.createElement('div');
-  chip.className = `ctx-chip ${editingNoteId ? 'followup' : ''}`;
-  const label = editingNoteId
-    ? `续聊便签: ${followupTitle}`
-    : `${targetSectionHeading ? `${targetSectionHeading.slice(0, 14)} · ` : ''}“${activeAnchor?.exact || ''}”`;
+  // 1. Render staged screenshot thumbnails first
+  for (const img of stagedImages) {
+    const card = document.createElement('div');
+    card.className = 'img-chip';
+    const dimText = img.width && img.height ? ` (${img.width}×${img.height})` : '';
+    card.innerHTML = `
+      <img src="${img.dataUrl}" alt="${escapeHtml(img.name)}" title="点击放大预览: ${escapeHtml(img.name + dimText)}" />
+      <button class="img-chip-rm" type="button" title="移除此截图">×</button>
+    `;
+    card.querySelector('img')?.addEventListener('click', () => openImageLightbox(img.dataUrl));
+    card.querySelector('.img-chip-rm')?.addEventListener('click', () => {
+      stagedImages = stagedImages.filter((x) => x.id !== img.id);
+      renderChips();
+    });
+    chipsTray.appendChild(card);
+  }
 
-  chip.innerHTML = `
-    <span class="ctx-chip-text" title="${escapeHtml(activeAnchor?.exact || followupTitle)}">${escapeHtml(label)}</span>
-    <button class="ctx-chip-rm" type="button" title="移除引用">×</button>
-  `;
-  chip.querySelector('.ctx-chip-rm')?.addEventListener('click', () => {
-    activeAnchor = null;
-    editingNoteId = undefined;
-    followupTitle = '';
-    renderChips();
-  });
-  chipsTray.appendChild(chip);
+  // 2. Render text selection / followup chip if present
+  if (activeAnchor || editingNoteId) {
+    const chip = document.createElement('div');
+    chip.className = `ctx-chip ${editingNoteId ? 'followup' : ''}`;
+    const label = editingNoteId
+      ? `续聊便签: ${followupTitle}`
+      : `${targetSectionHeading ? `${targetSectionHeading.slice(0, 14)} · ` : ''}“${activeAnchor?.exact || ''}”`;
+
+    chip.innerHTML = `
+      <span class="ctx-chip-text" title="${escapeHtml(activeAnchor?.exact || followupTitle)}">${escapeHtml(label)}</span>
+      <button class="ctx-chip-rm" type="button" title="移除引用">×</button>
+    `;
+    chip.querySelector('.ctx-chip-rm')?.addEventListener('click', () => {
+      activeAnchor = null;
+      editingNoteId = undefined;
+      followupTitle = '';
+      renderChips();
+    });
+    chipsTray.appendChild(chip);
+  }
 }
 
-chrome.runtime.onMessage.addListener((msg) => {
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === 'sidepanel:contextUpdated' && msg.context) {
     applyIncomingContext(msg.context as ActivePageSelectionContext);
+    return false;
   }
+  if (msg?.type === 'sidepanel:screenshotCaptured' && msg.screenshot) {
+    if (msg.context) {
+      applyIncomingContext(msg.context as ActivePageSelectionContext);
+    }
+    const shot = msg.screenshot as CapturedScreenshotPayload;
+    addStagedImage({
+      id: shot.id,
+      name: shot.name,
+      mimeType: shot.mimeType,
+      dataUrl: shot.dataUrl,
+      width: shot.width,
+      height: shot.height
+    });
+    sendResponse({ received: true });
+    return false;
+  }
+  return false;
 });
 
 chrome.tabs.onActivated.addListener(() => {
@@ -560,8 +839,8 @@ async function getBridgeAuthInfo(): Promise<{ baseUrl: string; headers: Record<s
 }
 
 async function sendTurn(): Promise<void> {
-  const prompt = promptInput.value.trim();
-  if (!prompt || isStreaming) return;
+  const rawPrompt = promptInput.value.trim();
+  if ((!rawPrompt && stagedImages.length === 0) || isStreaming) return;
 
   if (!bridgeOnline) {
     await loadConfigFromBridge();
@@ -572,13 +851,18 @@ async function sendTurn(): Promise<void> {
   }
 
   await syncActiveTab(false);
+  const turnImages = [...stagedImages];
+  const prompt = rawPrompt || '请结合附带的截图内容进行解析说明。';
+
   promptInput.value = '';
   promptInput.style.height = 'auto';
+  stagedImages = [];
 
   turns.push({
     role: 'user',
-    text: prompt,
+    text: rawPrompt,
     attachedExcerpt: activeAnchor?.exact || (editingNoteId ? followupTitle : undefined),
+    attachedImages: turnImages,
     thoughts: '',
     steps: []
   });
@@ -596,10 +880,19 @@ async function sendTurn(): Promise<void> {
   setStreamingState(true);
   renderAll();
 
+  const wireImages: ChatImageAttachment[] = turnImages.map((img) => ({
+    name: img.name,
+    mimeType: img.mimeType,
+    dataBase64: img.dataUrl,
+    width: img.width,
+    height: img.height
+  }));
+
   const payload: ChatTurnRequest = {
     dialogId: currentDialogId,
     agentId: selectedAgentId,
     prompt,
+    images: wireImages.length > 0 ? wireImages : undefined,
     proxyOverride,
     readOnly: readOnlyMode,
     repoAliases: selectedRepoAlias ? [selectedRepoAlias] : [],
@@ -612,15 +905,64 @@ async function sendTurn(): Promise<void> {
       sectionHeading: targetSectionHeading
     }
   };
+  assistant.retryPayload = payload;
 
+  await executeStreamForAssistantTurn(payload, assistant, true);
+}
+
+async function waitForBridgeOnline(maxAttempts = 4, delayMs = 900): Promise<boolean> {
+  const { baseUrl } = await getBridgeAuthInfo();
+  for (let i = 0; i < maxAttempts; i++) {
+    await new Promise((r) => setTimeout(r, delayMs));
+    try {
+      const resp = await fetch(`${baseUrl}/api/health`);
+      if (resp.ok) {
+        bridgeOnline = true;
+        return true;
+      }
+    } catch {
+      // keep waiting
+    }
+  }
+  return false;
+}
+
+async function retryFailedAssistantTurn(assistant: TurnItem): Promise<void> {
+  if (isStreaming || !assistant.retryPayload) return;
+  assistant.error = undefined;
+  assistant.streaming = true;
+  assistant.elapsedSec = 0;
+  // Preserve sessionId if captured earlier so CLI resumes the exact conversation!
+  const nextPayload: ChatTurnRequest = {
+    ...assistant.retryPayload,
+    dialogId: currentDialogId,
+    sessionId: sessionId || assistant.retryPayload.sessionId
+  };
+  assistant.retryPayload = nextPayload;
+  assistant.steps.push({
+    kind: 'status',
+    label: '正在重连本地 CLI 恢复生成...',
+    done: true
+  });
+  setStreamingState(true);
+  renderAll();
+  await executeStreamForAssistantTurn(nextPayload, assistant, false);
+}
+
+async function executeStreamForAssistantTurn(
+  payload: ChatTurnRequest,
+  assistant: TurnItem,
+  allowAutoRecover: boolean
+): Promise<void> {
   appendLog(
     'meta',
-    `>>> 发送提问 [${selectedAgentId}] dialog=${currentDialogId} repo=${selectedRepoAlias || 'none'}`
+    `>>> 发送提问 [${payload.agentId}] dialog=${payload.dialogId} imgs=${payload.images?.length || 0} repo=${payload.repoAliases?.[0] || 'none'}`
   );
 
   // Stream SSE directly from Side Panel (chrome-extension:// origin) — immune to MV3 30s Service Worker idle kills!
   const ac = new AbortController();
   activeStreamAbort = ac;
+  let receivedDone = false;
 
   const handleStreamEvent = (ev: ChatStreamEvent) => {
     switch (ev.type) {
@@ -642,6 +984,9 @@ async function sendTurn(): Promise<void> {
       }
       case 'session': {
         sessionId = ev.sessionId;
+        if (assistant.retryPayload) {
+          assistant.retryPayload.sessionId = ev.sessionId;
+        }
         appendLog('meta', `会话 ID: ${ev.sessionId}`);
         break;
       }
@@ -704,6 +1049,7 @@ async function sendTurn(): Promise<void> {
         break;
       }
       case 'done': {
+        receivedDone = true;
         if (ev.sessionId) sessionId = ev.sessionId;
         if (ev.fullText && !assistant.text) assistant.text = ev.fullText;
         for (const s of assistant.steps) s.done = true;
@@ -713,6 +1059,7 @@ async function sendTurn(): Promise<void> {
     }
   };
 
+  let willAutoRetry = false;
   try {
     const { baseUrl, headers } = await getBridgeAuthInfo();
     const resp = await fetch(`${baseUrl}/api/chat/stream`, {
@@ -754,17 +1101,44 @@ async function sendTurn(): Promise<void> {
     }
   } catch (err: any) {
     if (!ac.signal.aborted) {
+      // Seamless Auto-Recovery: if stream dropped before emitting partial text (e.g. daemon restart / local socket blip),
+      // wait up to ~3.5s for Bridge to come online and automatically resume the exact session!
+      if (allowAutoRecover && !receivedDone && assistant.text.length === 0) {
+        for (const s of assistant.steps) s.done = true;
+        assistant.steps.push({
+          kind: 'status',
+          label: '本地连接闪断，正在自动重连并恢复会话...',
+          done: false
+        });
+        appendLog('meta', `检测到连接闪断 (${err?.message || err})，正在等待 Bridge 恢复后自动续传...`);
+        renderAll();
+        const online = await waitForBridgeOnline(4, 900);
+        if (online && !ac.signal.aborted) {
+          const lastStatus = assistant.steps[assistant.steps.length - 1];
+          if (lastStatus) lastStatus.done = true;
+          willAutoRetry = true;
+          const resumedPayload: ChatTurnRequest = {
+            ...payload,
+            sessionId: sessionId || payload.sessionId
+          };
+          assistant.retryPayload = resumedPayload;
+          await executeStreamForAssistantTurn(resumedPayload, assistant, false);
+          return;
+        }
+      }
       assistant.error = `流式连接中断: ${err?.message || String(err)}`;
       appendLog('err', assistant.error);
     } else {
       appendLog('meta', '已手动停止当前生成');
     }
   } finally {
-    activeStreamAbort = null;
-    assistant.streaming = false;
-    for (const s of assistant.steps) s.done = true;
-    setStreamingState(false);
-    renderAll();
+    if (!willAutoRetry) {
+      activeStreamAbort = null;
+      assistant.streaming = false;
+      for (const s of assistant.steps) s.done = true;
+      setStreamingState(false);
+      renderAll();
+    }
   }
 }
 
@@ -801,18 +1175,25 @@ function renderAll(): void {
           <line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/>
         </svg>
       </div>
-      <h3>常驻上下文 · 并排源码考证</h3>
-      <p>左侧划词（或选中后右键）、点选段落即可提问；同一对话内常驻复用同一个 CLI 进程，连续追问零冷启。</p>
+      <h3>常驻上下文 · 并排源码与截图考证</h3>
+      <p>左侧划词、点选节点、框选网页截图或直接 ⌘V 粘贴截图即可提问；同一对话常驻复用同一个 CLI 进程。</p>
       <div class="quick-pills">
         <button id="qpPick" class="quick-pill" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="2"/></svg>
           点选页面段落
+        </button>
+        <button id="qpCrop" class="quick-pill" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg>
+          框选网页截图
         </button>
         <button id="qpSettings" class="quick-pill" type="button">配置仓库与代理</button>
       </div>
     `;
     chatView.appendChild(empty);
     empty.querySelector('#qpPick')?.addEventListener('click', () => btnPicker.click());
+    empty
+      .querySelector('#qpCrop')
+      ?.addEventListener('click', () => void triggerPageScreenshotCrop());
     empty.querySelector('#qpSettings')?.addEventListener('click', () =>
       chrome.runtime.openOptionsPage()
     );
@@ -829,9 +1210,25 @@ function renderAll(): void {
         q.textContent = t.attachedExcerpt;
         u.appendChild(q);
       }
-      const txt = document.createElement('div');
-      txt.textContent = t.text;
-      u.appendChild(txt);
+      if (t.attachedImages && t.attachedImages.length > 0) {
+        const gallery = document.createElement('div');
+        gallery.className = 'turn-user-imgs';
+        for (const img of t.attachedImages) {
+          const thumb = document.createElement('img');
+          thumb.className = 'turn-user-img';
+          thumb.src = img.dataUrl;
+          thumb.alt = img.name;
+          thumb.title = `点击放大预览: ${img.name}`;
+          thumb.addEventListener('click', () => openImageLightbox(img.dataUrl));
+          gallery.appendChild(thumb);
+        }
+        u.appendChild(gallery);
+      }
+      if (t.text) {
+        const txt = document.createElement('div');
+        txt.textContent = t.text;
+        u.appendChild(txt);
+      }
       chatView.appendChild(u);
       continue;
     }
@@ -895,7 +1292,18 @@ function renderAll(): void {
     if (t.error) {
       const err = document.createElement('div');
       err.className = 'err-box';
-      err.textContent = t.error;
+      const msgSpan = document.createElement('span');
+      msgSpan.textContent = t.error;
+      err.appendChild(msgSpan);
+
+      if (!t.streaming && t.retryPayload) {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'err-retry-btn';
+        retryBtn.textContent = '↻ 重试本轮';
+        retryBtn.addEventListener('click', () => void retryFailedAssistantTurn(t));
+        err.appendChild(retryBtn);
+      }
       wrap.appendChild(err);
     }
 
@@ -949,9 +1357,13 @@ async function openPinSheet(
   answerMd: string,
   aiDistill: boolean
 ): Promise<void> {
-  if (!editingNoteId && !activeAnchor) {
-    alert('请先在左侧页面划词选中句子（或右键发送至侧栏），再钉入便签。');
+  const pinAnchor = activeAnchor || lastInferredCropAnchor;
+  if (!editingNoteId && !pinAnchor) {
+    alert('请先在左侧页面划词、点选节点或框选网页截图定位一个段落，再钉入便签。');
     return;
+  }
+  if (!activeAnchor && lastInferredCropAnchor) {
+    activeAnchor = lastInferredCropAnchor;
   }
 
   sheetMask.classList.add('open');

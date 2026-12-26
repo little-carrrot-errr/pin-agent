@@ -71,6 +71,13 @@ interface PickCandidate {
   let candidateIndex = 0;
   let lastPointerTarget: Element | null = null;
 
+  let cropActive = false;
+  let cropDragging = false;
+  let cropStartX = 0;
+  let cropStartY = 0;
+  let cropCurX = 0;
+  let cropCurY = 0;
+
   const host = document.createElement('div');
   host.id = 'pin-agent-ext-host';
   host.style.all = 'initial';
@@ -221,6 +228,39 @@ interface PickCandidate {
         box-shadow: 0 10px 30px rgba(0, 0, 0, 0.24);
         display: none;
       }
+      .crop-mask {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483642;
+        display: none;
+        cursor: crosshair;
+        background: rgba(9, 9, 11, 0.28);
+        user-select: none;
+      }
+      .crop-mask.dragging {
+        background: transparent;
+      }
+      .crop-box {
+        position: fixed;
+        display: none;
+        border: 1.5px solid #f59e0b;
+        border-radius: 4px;
+        box-shadow: 0 0 0 9999px rgba(9, 9, 11, 0.42);
+        pointer-events: none;
+      }
+      .crop-size {
+        position: absolute;
+        bottom: -23px;
+        right: -1px;
+        background: rgba(24, 24, 27, 0.92);
+        color: #fde68a;
+        font-size: 10.5px;
+        font-weight: 600;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        padding: 1px 6px;
+        border-radius: 4px;
+        white-space: nowrap;
+      }
     </style>
     <button id="selPopover" class="popover" type="button">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -233,6 +273,13 @@ interface PickCandidate {
       <span>单击拾取任意节点/图表 · 按 <kbd>↑</kbd> <kbd>↓</kbd> 扩大/缩小层级 · <kbd>ESC</kbd> 退出</span>
       <button id="btnCancelPicker" type="button">取消</button>
     </div>
+    <div id="cropMask" class="crop-mask">
+      <div id="cropBox" class="crop-box"><span id="cropSize" class="crop-size">0 × 0</span></div>
+    </div>
+    <div id="cropHud" class="picker-hud">
+      <span>✂️ 按住鼠标拖拽框选网页区域截图 · <kbd>ESC</kbd> 退出</span>
+      <button id="btnCancelCrop" type="button">取消</button>
+    </div>
     <div id="toast" class="toast"></div>
   `;
 
@@ -241,6 +288,11 @@ interface PickCandidate {
   const pickerTag = shadow.getElementById('pickerTag') as HTMLSpanElement;
   const pickerHud = shadow.getElementById('pickerHud') as HTMLDivElement;
   const btnCancelPicker = shadow.getElementById('btnCancelPicker') as HTMLButtonElement;
+  const cropMask = shadow.getElementById('cropMask') as HTMLDivElement;
+  const cropBox = shadow.getElementById('cropBox') as HTMLDivElement;
+  const cropSize = shadow.getElementById('cropSize') as HTMLSpanElement;
+  const cropHud = shadow.getElementById('cropHud') as HTMLDivElement;
+  const btnCancelCrop = shadow.getElementById('btnCancelCrop') as HTMLButtonElement;
   const toastEl = shadow.getElementById('toast') as HTMLDivElement;
 
   function showToast(msg: string): void {
@@ -529,6 +581,7 @@ interface PickCandidate {
   }
 
   function setPickerMode(enabled: boolean): void {
+    if (enabled && cropActive) setCropMode(false);
     pickerActive = enabled;
     pickerHud.style.display = enabled ? 'inline-flex' : 'none';
     if (!enabled) {
@@ -543,12 +596,150 @@ interface PickCandidate {
     }
   }
 
+  function setCropMode(enabled: boolean): void {
+    if (enabled && pickerActive) setPickerMode(false);
+    cropActive = enabled;
+    cropDragging = false;
+    cropMask.classList.remove('dragging');
+    cropMask.style.display = enabled ? 'block' : 'none';
+    cropHud.style.display = enabled ? 'inline-flex' : 'none';
+    cropBox.style.display = 'none';
+    if (enabled) {
+      selPopover.style.display = 'none';
+    }
+  }
+
+  function updateCropBoxVisual(): void {
+    const left = Math.min(cropStartX, cropCurX);
+    const top = Math.min(cropStartY, cropCurY);
+    const w = Math.abs(cropCurX - cropStartX);
+    const h = Math.abs(cropCurY - cropStartY);
+    cropBox.style.left = `${left}px`;
+    cropBox.style.top = `${top}px`;
+    cropBox.style.width = `${w}px`;
+    cropBox.style.height = `${h}px`;
+    cropSize.textContent = `${Math.round(w)} × ${Math.round(h)}`;
+    cropBox.style.display = w >= 2 && h >= 2 ? 'block' : 'none';
+  }
+
   btnCancelPicker.addEventListener('click', () => setPickerMode(false), { signal });
+  btnCancelCrop.addEventListener('click', () => setCropMode(false), { signal });
+
+  cropMask.addEventListener(
+    'mousedown',
+    (e) => {
+      if (!cropActive || e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      cropDragging = true;
+      cropMask.classList.add('dragging');
+      cropStartX = e.clientX;
+      cropStartY = e.clientY;
+      cropCurX = e.clientX;
+      cropCurY = e.clientY;
+      updateCropBoxVisual();
+    },
+    { signal }
+  );
+
+  window.addEventListener(
+    'mousemove',
+    (e) => {
+      if (!cropActive || !cropDragging) return;
+      cropCurX = Math.max(0, Math.min(window.innerWidth, e.clientX));
+      cropCurY = Math.max(0, Math.min(window.innerHeight, e.clientY));
+      updateCropBoxVisual();
+    },
+    { capture: true, signal }
+  );
+
+  window.addEventListener(
+    'mouseup',
+    async (e) => {
+      if (!cropActive || !cropDragging) return;
+      e.preventDefault();
+      e.stopPropagation();
+      cropCurX = Math.max(0, Math.min(window.innerWidth, e.clientX));
+      cropCurY = Math.max(0, Math.min(window.innerHeight, e.clientY));
+
+      const left = Math.min(cropStartX, cropCurX);
+      const top = Math.min(cropStartY, cropCurY);
+      const width = Math.abs(cropCurX - cropStartX);
+      const height = Math.abs(cropCurY - cropStartY);
+
+      setCropMode(false);
+
+      if (width < 12 || height < 12) {
+        showToast('框选区域过小，已取消截图');
+        return;
+      }
+
+      // Infer underlying section & mount target at the center of the screenshotted region
+      const centerX = left + width / 2;
+      const centerY = top + height / 2;
+      const hitEl = document.elementFromPoint(centerX, centerY);
+      let inferredHeading = '';
+      let inferredAnchor: TextQuoteAnchor | undefined;
+      if (hitEl && !host.contains(hitEl)) {
+        const candidates = buildPickCandidateStack(hitEl, centerX, centerY);
+        const topCand = candidates[0];
+        if (topCand) {
+          inferredHeading = findNearestHeading(topCand.htmlMountTarget);
+          inferredAnchor = {
+            exact: topCand.anchorExact,
+            prefix: '',
+            suffix: '',
+            blockHint: topCand.element.tagName.toLowerCase()
+          };
+          if (!pendingRange && !pendingHtmlMountTarget) {
+            pendingHtmlMountTarget = topCand.htmlMountTarget;
+          }
+        }
+      }
+
+      // Wait two animation frames so the crop overlay is 100% unpainted before captureVisibleTab!
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 20)))
+      );
+
+      const res = await safeRuntimeSend({
+        type: 'ext:captureCroppedTab',
+        rect: {
+          x: left,
+          y: top,
+          width,
+          height,
+          viewportWidth: window.innerWidth,
+          viewportHeight: window.innerHeight,
+          dpr: window.devicePixelRatio || 1
+        },
+        pageContext: {
+          fileUrl: location.href,
+          pageTitle: document.title,
+          sectionHeading: inferredHeading,
+          inferredAnchor
+        }
+      });
+
+      if (res?.ok) {
+        showToast('✂️ 截图已添加至右侧对话框');
+      } else {
+        showToast(`截图失败: ${res?.error || '请确认已授予页面访问权限'}`);
+      }
+    },
+    { capture: true, signal }
+  );
 
   document.addEventListener(
     'keydown',
     (e) => {
-      if (!isContextValid() || !pickerActive) return;
+      if (!isContextValid()) return;
+      if (cropActive && e.key === 'Escape') {
+        e.preventDefault();
+        setCropMode(false);
+        return;
+      }
+      if (!pickerActive) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         setPickerMode(false);
@@ -913,6 +1104,12 @@ interface PickCandidate {
     if (msg?.type === 'pin-agent:start-picker') {
       setPickerMode(!pickerActive);
       sendResponse({ ok: true, active: pickerActive });
+      return false;
+    }
+
+    if (msg?.type === 'pin-agent:start-screenshot-crop') {
+      setCropMode(!cropActive);
+      sendResponse({ ok: true, active: cropActive });
       return false;
     }
 

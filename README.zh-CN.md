@@ -18,8 +18,9 @@
 
 ## ✨ 核心特性
 
-1. **Chrome 本地 HTML 划词即问（Shadow DOM 页边抽屉）**
-   - 在任意 `file:///.../*.html` 页面选中文字，点击悬浮胶囊 `📌 问本地 Agent`，右侧直接展开样式完全隔离的对话抽屉，实时流式展示 Agent 的源码检索工具调用与回答。
+1. **Chrome 原生并排侧栏（`chrome.sidePanel`）+ 四种上下文输入方式**
+   - 原生浏览器分栏布局（左侧本地 HTML 自动窄屏重排、绝不遮挡正文），支持亮色 / 暗色主题与「对话 | CLI 日志」双视图。
+   - **四种输入方式自由组合**：① **划词即问**（悬浮毛玻璃胶囊 + 右键菜单）；② **全能 DOM / SVG 节点点选器**（支持平铺 `<rect>`+`<text>` 的内联 SVG 图表内部单框拾取，按 `↑` / `↓` 实时缩放选区层级）；③ **网页区域框选截图**（直接在左侧页面拖拽框选图表/表格/公式高清截图）；④ **`⌘V / Ctrl+V` 剪贴板粘贴截图、拖拽与上传图片**。
 2. **兼容任意主流终端 CLI Agent**
    - 开箱内置 **`Antigravity (agy)`**、**`Claude Code (claude / cc)`**、**`OpenCode (opencode)`**、**`Gemini CLI (gemini)`**、**`OpenAI Codex (codex)`** 适配器，并支持在设置页添加任意自定义 CLI 命令模板。
 3. **可视化按需 Proxy 中心（Per-CLI 进程级隔离 + 跨电脑自适应）**
@@ -63,7 +64,10 @@ pnpm build
 # 自检本机已安装的 CLI Agent 与代理端口状态
 node packages/bridge/dist/cli.js doctor
 
-# 启动本地守护桥 (仅监听 127.0.0.1:17321)
+# 推荐（macOS）：注册为开机自启、崩溃秒级自愈的独立后台服务（关闭终端也不掉线）
+node packages/bridge/dist/cli.js service install
+
+# 或在前台启动本地守护桥 (仅监听 127.0.0.1:17321)
 pnpm start:bridge
 ```
 

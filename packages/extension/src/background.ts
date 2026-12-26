@@ -9,6 +9,15 @@ import type {
 
 const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:17321';
 
+export interface CapturedScreenshotPayload {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+  width: number;
+  height: number;
+}
+
 export interface ActivePageSelectionContext {
   tabId: number;
   fileUrl: string;
@@ -16,6 +25,8 @@ export interface ActivePageSelectionContext {
   sectionHeading?: string;
   surroundingText?: string;
   anchor?: TextQuoteAnchor;
+  inferredAnchor?: TextQuoteAnchor;
+  screenshot?: CapturedScreenshotPayload;
   followup?: {
     noteId: string;
     agentId?: string;
@@ -27,6 +38,75 @@ export interface ActivePageSelectionContext {
 }
 
 let latestContext: ActivePageSelectionContext | null = null;
+let pendingScreenshotsQueue: CapturedScreenshotPayload[] = [];
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader !== 'undefined') {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(reader.error || new Error('FileReader error'));
+      reader.readAsDataURL(blob);
+      return;
+    }
+    blob
+      .arrayBuffer()
+      .then((buf) => {
+        const bytes = new Uint8Array(buf);
+        const chunks: string[] = [];
+        for (let i = 0; i < bytes.length; i += 8192) {
+          chunks.push(String.fromCharCode(...bytes.subarray(i, i + 8192)));
+        }
+        resolve(`data:${blob.type || 'image/png'};base64,${btoa(chunks.join(''))}`);
+      })
+      .catch(reject);
+  });
+}
+
+async function cropVisibleTabPng(
+  fullDataUrl: string,
+  rect: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    viewportWidth: number;
+    viewportHeight: number;
+    dpr: number;
+  }
+): Promise<{ dataUrl: string; width: number; height: number }> {
+  const resp = await fetch(fullDataUrl);
+  const srcBlob = await resp.blob();
+  const bitmap = await createImageBitmap(srcBlob);
+
+  try {
+    const scaleX = rect.viewportWidth > 0 ? bitmap.width / rect.viewportWidth : rect.dpr || 1;
+    const scaleY = rect.viewportHeight > 0 ? bitmap.height / rect.viewportHeight : rect.dpr || 1;
+
+    const sx = Math.max(0, Math.min(bitmap.width - 1, Math.round(rect.x * scaleX)));
+    const sy = Math.max(0, Math.min(bitmap.height - 1, Math.round(rect.y * scaleY)));
+    const sw = Math.max(1, Math.min(bitmap.width - sx, Math.round(rect.width * scaleX)));
+    const sh = Math.max(1, Math.min(bitmap.height - sy, Math.round(rect.height * scaleY)));
+
+    const maxEdge = 2000;
+    const downscale = Math.min(1, maxEdge / Math.max(sw, sh));
+    const outW = Math.max(1, Math.round(sw * downscale));
+    const outH = Math.max(1, Math.round(sh * downscale));
+
+    const canvas = new OffscreenCanvas(outW, outH);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('OffscreenCanvas 2D context unavailable');
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, outW, outH);
+
+    const outBlob = await canvas.convertToBlob({ type: 'image/png' });
+    const dataUrl = await blobToDataUrl(outBlob);
+    return { dataUrl, width: outW, height: outH };
+  } finally {
+    bitmap.close();
+  }
+}
 
 // Clicking the PinAgent toolbar icon natively toggles Chrome's right Side Panel
 chrome.sidePanel
@@ -41,6 +121,11 @@ function registerContextMenus(): void {
       id: 'pin-agent-ask-selection',
       title: '发送选中内容至 PinAgent 侧栏考证',
       contexts: ['selection']
+    });
+    chrome.contextMenus.create({
+      id: 'pin-agent-crop-screenshot',
+      title: '在当前页面框选截图发送至 PinAgent',
+      contexts: ['page', 'image']
     });
     chrome.contextMenus.create({
       id: 'pin-agent-open-panel',
@@ -123,8 +208,14 @@ chrome.contextMenus?.onClicked.addListener((info, tab) => {
 
   openPromise
     .then(async () => {
-      // Also ask content script (auto-injecting if needed) to capture exact DOM Range & prefix/suffix anchor!
       const injected = await ensureContentScriptOnTab(tabId);
+      if (info.menuItemId === 'pin-agent-crop-screenshot' && injected) {
+        await chrome.tabs
+          .sendMessage(tabId, { type: 'pin-agent:start-screenshot-crop' })
+          .catch(() => null);
+        return;
+      }
+      // Also ask content script (auto-injecting if needed) to capture exact DOM Range & prefix/suffix anchor!
       if (injected && selectedText) {
         const rich = await chrome.tabs
           .sendMessage(tabId, { type: 'pin-agent:capture-selection' })
@@ -226,6 +317,73 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         .catch(() => {});
     }
     sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg?.type === 'ext:captureCroppedTab') {
+    (async () => {
+      const tabId = sender.tab?.id;
+      const windowId = sender.tab?.windowId;
+      if (!tabId || typeof windowId !== 'number') {
+        return { ok: false, error: 'Missing active tab window' };
+      }
+
+      const fullDataUrl = await chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
+      const cropped = await cropVisibleTabPng(fullDataUrl, msg.rect);
+
+      const shot: CapturedScreenshotPayload = {
+        id: `shot-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        name: `网页截图 (${cropped.width}×${cropped.height}).png`,
+        mimeType: 'image/png',
+        dataUrl: cropped.dataUrl,
+        width: cropped.width,
+        height: cropped.height
+      };
+
+      const pageCtx = msg.pageContext || {};
+      const nextContext: ActivePageSelectionContext = {
+        tabId,
+        fileUrl: pageCtx.fileUrl || sender.tab?.url || '',
+        pageTitle: pageCtx.pageTitle || sender.tab?.title || '',
+        sectionHeading: pageCtx.sectionHeading || latestContext?.sectionHeading || '',
+        anchor: latestContext?.tabId === tabId ? latestContext?.anchor : undefined,
+        inferredAnchor: pageCtx.inferredAnchor,
+        screenshot: shot,
+        updatedAt: Date.now()
+      };
+      latestContext = nextContext;
+
+      // Try delivering straight to open Side Panel; if Side Panel isn't open yet, queue it and open Side Panel!
+      let delivered = false;
+      try {
+        const ack = await chrome.runtime.sendMessage({
+          type: 'sidepanel:screenshotCaptured',
+          screenshot: shot,
+          context: nextContext
+        });
+        if (ack?.received) delivered = true;
+      } catch {
+        // Side panel not open yet
+      }
+
+      if (!delivered) {
+        pendingScreenshotsQueue.push(shot);
+        if (pendingScreenshotsQueue.length > 4) pendingScreenshotsQueue.shift();
+        if (chrome.sidePanel?.open) {
+          await chrome.sidePanel.open({ tabId }).catch(() => {});
+        }
+      }
+
+      return { ok: true, width: cropped.width, height: cropped.height };
+    })()
+      .then(sendResponse)
+      .catch((err: any) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
+  if (msg?.type === 'ext:drainPendingScreenshots') {
+    const items = pendingScreenshotsQueue.splice(0, pendingScreenshotsQueue.length);
+    sendResponse({ ok: true, screenshots: items });
     return false;
   }
 

@@ -1,13 +1,17 @@
+import fs from 'node:fs/promises';
 import net from 'node:net';
 import { describe, expect, it } from 'vitest';
 import { createDefaultConfig, type StickyNotePayload } from '@pin-agent/shared';
+import { materializeImageAttachments } from '../config-store.js';
 import {
   buildShellWrappedSpawn,
   resolveProxyForAgent
 } from '../proxy.js';
 import {
   buildCliInvocation,
+  composeContextualPrompt,
   parseCliOutputLine,
+  resolveCwdForTurn,
   type StreamParserState
 } from '../cli-runner.js';
 import {
@@ -109,9 +113,74 @@ describe('Multi-CLI invocation & stream parser', () => {
       'hello',
       ['/repo/backend'],
       true,
-      'oc-789'
+      'oc-789',
+      undefined,
+      ['/tmp/shot-1.png']
     );
-    expect(oc.args).toEqual(['run', '--format', 'json', '--session', 'oc-789', 'hello']);
+    expect(oc.args).toEqual(['run', '--format', 'json', '--session', 'oc-789', '-f', '/tmp/shot-1.png', 'hello']);
+
+    const codex = buildCliInvocation(
+      cfg.agents.find((a) => a.id === 'codex')!,
+      'inspect screenshot',
+      ['/repo/backend'],
+      true,
+      undefined,
+      undefined,
+      ['/tmp/shot-1.png']
+    );
+    expect(codex.args).toEqual(['exec', '--json', '--sandbox', 'read-only', '-i', '/tmp/shot-1.png', '-']);
+  });
+
+  it('materializes dataUrl/base64 screenshots safely with 0600 permissions and composes multimodal prompt', async () => {
+    const prevHome = process.env.PIN_AGENT_HOME;
+    process.env.PIN_AGENT_HOME = `/tmp/pin-agent-shots-${Date.now()}`;
+    try {
+      const tinyPngBase64 =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      const paths = await materializeImageAttachments([
+        {
+          name: 'crop.png',
+          mimeType: 'image/png',
+          dataBase64: `data:image/png;base64,${tinyPngBase64}`
+        }
+      ]);
+      expect(paths).toHaveLength(1);
+      expect(paths[0]).toMatch(/screenshots\/shot-.*\.png$/);
+      const st = await fs.stat(paths[0]);
+      expect(st.size).toBeGreaterThan(20);
+
+      // Reject unsupported non-image MIME types
+      await expect(
+        materializeImageAttachments([
+          { mimeType: 'text/html', dataBase64: 'PGh0bWw+PC9odG1sPg==' }
+        ])
+      ).rejects.toThrow(/不支持的图片格式/);
+
+      const prompt = composeContextualPrompt(
+        { agentId: 'agy', prompt: '' },
+        {
+          readOnly: true,
+          hasRepo: false,
+          isFollowupTurnInSameProcess: false,
+          imagePaths: paths
+        }
+      );
+      expect(prompt).toContain('【附带截图文件');
+      expect(prompt).toContain(paths[0]);
+
+      // Verify CWD isolation prevents scanning massive HTML note directories in read-only repo=none mode
+      expect(
+        resolveCwdForTurn([], 'file:///Users/demo/notes/huge-book.html', true, '/tmp/pa-sandbox')
+      ).toBe('/tmp/pa-sandbox');
+      expect(
+        resolveCwdForTurn([], 'file:///Users/demo/notes/huge-book.html', false, '/tmp/pa-sandbox')
+      ).toBe('/Users/demo/notes');
+      expect(
+        resolveCwdForTurn(['/Users/demo/repo'], 'file:///Users/demo/notes/huge-book.html', true, '/tmp/pa-sandbox')
+      ).toBe('/Users/demo/repo');
+    } finally {
+      process.env.PIN_AGENT_HOME = prevHome;
+    }
   });
 
   it('normalizes streaming NDJSON deltas, tool calls, and session IDs without duplication', () => {

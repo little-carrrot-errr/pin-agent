@@ -12,7 +12,11 @@ When reading local `.html` technical books, offline documentation, arXiv HTML pa
 
 ## ✨ Key Features
 
-- **🖱️ Select-to-Ask in Chrome (`file://` & localhost)**: Highlight any phrase on a local HTML page to open a Shadow-DOM isolated margin chat drawer right beside your reading view.
+- **🖱️ Chrome Native Side Panel + 4 Multimodal Input Modes (`file://` & localhost)**:
+  1. **Select-to-Ask**: Highlight any phrase (floating glass popover or right-click menu) to stream answers side-by-side without overlapping page content.
+  2. **Universal DOM & SVG Block Picker**: Hover to pick any paragraph, table, or individual `<rect>`/`<text>` node inside inline `<svg>` diagrams, with `↑` / `↓` arrow keys to zoom hierarchy levels.
+  3. **In-Page Region Screenshot Crop**: Drag a selection rectangle over complex charts, tables, or formulas to capture crisp Retina screenshots directly into the chat composer.
+  4. **Clipboard Paste (`⌘V` / `Ctrl+V`), Drag-and-Drop & Image Upload**: Paste system screenshots straight into the dialog and inspect them in one persistent multi-turn CLI process.
 - **🤖 Universal Multi-CLI Agent Adapter**: Out-of-the-box support for **Antigravity (`agy`)**, **Claude Code (`claude` / `cc`)**, **OpenCode (`opencode`)**, **Gemini CLI (`gemini`)**, **OpenAI Codex (`codex`)**, plus any custom CLI command template.
 - **🌐 Visual On-Demand Proxy Isolation**:
   - Configure HTTP/SOCKS5 proxy URLs or shell pre-hooks (e.g., `proxy_on`) directly inside the Extension Settings UI—no terminal config editing required.

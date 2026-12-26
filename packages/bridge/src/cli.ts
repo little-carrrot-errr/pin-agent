@@ -1,15 +1,22 @@
 #!/usr/bin/env node
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import {
   detectInstalledAgents,
+  getConfigDir,
   getConfigPath,
   getTokenPath,
   loadConfig,
   loadOrCreateToken,
   saveConfig
 } from './config-store.js';
+
+const execFileAsync = promisify(execFile);
+const LAUNCHD_LABEL = 'com.pinagent.bridge';
 import { applyDiscoveryToConfig, discoverLocalEnvironment } from './discover.js';
 import { runAgentChatStream } from './cli-runner.js';
 import { saveStickyNoteToHtmlFile } from './html-patcher.js';
@@ -219,6 +226,102 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (sub === 'service') {
+    const action = args[1] || 'status';
+    if (process.platform !== 'darwin') {
+      console.log('Service installer currently supports macOS launchd (on Linux/Windows use systemd or `pin-agent start`).');
+      return;
+    }
+
+    const plistDir = path.join(os.homedir(), 'Library', 'LaunchAgents');
+    const plistPath = path.join(plistDir, `${LAUNCHD_LABEL}.plist`);
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 501;
+    const cliEntry = fileURLToPath(import.meta.url);
+    const cfg = await loadConfig();
+    const logDir = getConfigDir();
+    await fs.mkdir(logDir, { recursive: true, mode: 0o700 });
+
+    if (action === 'uninstall') {
+      await execFileAsync('launchctl', ['bootout', `gui/${uid}/${LAUNCHD_LABEL}`]).catch(() => {});
+      await fs.rm(plistPath, { force: true });
+      console.log(`✅ Uninstalled LaunchAgent: ${plistPath}`);
+      return;
+    }
+
+    if (action === 'status') {
+      try {
+        const resp = await fetch(`http://${cfg.host}:${cfg.port}/api/health`);
+        const data = (await resp.json()) as any;
+        console.log(`✅ PinAgent Bridge is ONLINE at http://${cfg.host}:${cfg.port} (version=${data.version}, inFlightStreams=${data.inFlightStreams ?? 0})`);
+      } catch {
+        console.log(`⚪ PinAgent Bridge is OFFLINE at http://${cfg.host}:${cfg.port}`);
+      }
+      return;
+    }
+
+    if (action === 'install' || action === 'restart') {
+      // Zero-drop guard: wait up to 25s if a chat stream turn is currently in flight!
+      for (let i = 0; i < 25; i++) {
+        try {
+          const resp = await fetch(`http://${cfg.host}:${cfg.port}/api/health`);
+          const data = (await resp.json()) as any;
+          if (!data?.inFlightStreams || data.inFlightStreams <= 0) break;
+          if (i === 0) {
+            console.log(`⏳ Waiting for ${data.inFlightStreams} in-flight chat stream(s) to finish before restarting...`);
+          }
+          await new Promise((r) => setTimeout(r, 1000));
+        } catch {
+          break;
+        }
+      }
+
+      await fs.mkdir(plistDir, { recursive: true });
+      const envPath =
+        process.env.PATH ||
+        `${os.homedir()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`;
+      const plistXml = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LAUNCHD_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${process.execPath}</string>
+    <string>${cliEntry}</string>
+    <string>start</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${os.homedir()}</string>
+    <key>PATH</key>
+    <string>${envPath}</string>
+    <key>SHELL</key>
+    <string>${process.env.SHELL || '/bin/zsh'}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${path.join(logDir, 'bridge.log')}</string>
+  <key>StandardErrorPath</key>
+  <string>${path.join(logDir, 'bridge.err.log')}</string>
+</dict>
+</plist>
+`;
+      await fs.writeFile(plistPath, plistXml, 'utf8');
+      await execFileAsync('launchctl', ['bootout', `gui/${uid}/${LAUNCHD_LABEL}`]).catch(() => {});
+      await execFileAsync('launchctl', ['bootstrap', `gui/${uid}`, plistPath]);
+      await execFileAsync('launchctl', ['kickstart', '-k', `gui/${uid}/${LAUNCHD_LABEL}`]).catch(() => {});
+      console.log(`✅ Installed & started persistent macOS LaunchAgent (${LAUNCHD_LABEL})`);
+      console.log(`   Plist : ${plistPath}`);
+      console.log(`   Logs  : ${path.join(logDir, 'bridge.log')}`);
+      return;
+    }
+  }
+
   if (sub === 'start') {
     const portFlagIdx = args.indexOf('--port');
     const portOverride =
@@ -249,7 +352,11 @@ async function main(): Promise<void> {
   }
 
   console.log(`Usage:
-  pin-agent start [--port 17321]   Start local bridge daemon
+  pin-agent start [--port 17321]   Start local bridge daemon in foreground
+  pin-agent service install        Install & start persistent auto-healing macOS LaunchAgent daemon
+  pin-agent service restart        Zero-drop restart of LaunchAgent daemon (waits for active turns)
+  pin-agent service status         Check live daemon status & in-flight stream count
+  pin-agent service uninstall      Stop & remove macOS LaunchAgent daemon
   pin-agent discover [--json]      Auto-discover installed CLIs, shell proxy_on, proxy ports & git repos
   pin-agent onboard [--json]       Auto-generate optimal ~/.pin-agent/config.json from discovery
   pin-agent verify [--agent agy]   Run full end-to-end regression test (HTML patcher + Bridge + live CLI turn)

@@ -117,6 +117,7 @@ export async function startBridgeServer(opts?: {
   const initialCfg = await loadConfig();
   const host = opts?.host || initialCfg.host || '127.0.0.1';
   const requestedPort = opts?.port ?? initialCfg.port ?? 17321;
+  let inFlightStreams = 0;
 
   const server = http.createServer(async (req, res) => {
     setCorsHeaders(req, res);
@@ -129,12 +130,13 @@ export async function startBridgeServer(opts?: {
 
     const url = new URL(req.url || '/', `http://${host}`);
 
-    // Public health probe (no sensitive info exposed)
+    // Public health probe (no sensitive info exposed; reports active stream count for zero-drop restarts)
     if (req.method === 'GET' && url.pathname === '/api/health') {
       sendJson(res, 200, {
         ok: true,
         service: 'pin-agent-bridge',
-        version: '0.1.0'
+        version: '0.4.0',
+        inFlightStreams
       });
       return;
     }
@@ -294,17 +296,24 @@ export async function startBridgeServer(opts?: {
         return;
       }
 
-      // POST /api/chat/stream (SSE)
+      // POST /api/chat/stream (SSE — up to 36MB body to allow multiple Retina PNG screenshots)
       if (req.method === 'POST' && url.pathname === '/api/chat/stream') {
-        const body = await readJsonBody<ChatTurnRequest>(req);
+        const body = await readJsonBody<ChatTurnRequest>(req, 36 * 1024 * 1024);
         const config = await loadConfig();
+
+        req.socket.setTimeout(0);
+        req.socket.setNoDelay(true);
+        req.socket.setKeepAlive(true, 15_000);
 
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive'
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no'
         });
+        res.flushHeaders?.();
 
+        inFlightStreams += 1;
         const ac = new AbortController();
         res.on('close', () => {
           if (!res.writableEnded) ac.abort();
@@ -334,6 +343,7 @@ export async function startBridgeServer(opts?: {
             writeEvent({ type: 'error', message: err?.message || String(err) });
           }
         } finally {
+          inFlightStreams = Math.max(0, inFlightStreams - 1);
           clearInterval(heartbeatTimer);
           if (!res.writableEnded) res.end();
         }
@@ -421,6 +431,12 @@ export async function startBridgeServer(opts?: {
       sendJson(res, 500, { ok: false, error: err?.message || String(err) });
     }
   });
+
+  // Disable Node 18/20/22 default 300s requestTimeout so long reasoning SSE turns never get TCP-reset!
+  server.timeout = 0;
+  server.requestTimeout = 0;
+  server.headersTimeout = 120_000;
+  server.keepAliveTimeout = 120_000;
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);

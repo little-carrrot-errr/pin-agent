@@ -18,6 +18,11 @@ import {
   resolveProxyForAgent,
   type ResolvedProxyExecution
 } from './proxy.js';
+import {
+  ensureSandboxWorkspaceDir,
+  ensureScreenshotsDir,
+  materializeImageAttachments
+} from './config-store.js';
 
 export interface BuiltCliInvocation {
   command: string;
@@ -27,40 +32,79 @@ export interface BuiltCliInvocation {
   persistentKind?: 'agy-stream' | 'claude-stream';
 }
 
+export function resolveHtmlFileDir(htmlFilePath?: string): string | undefined {
+  if (!htmlFilePath) return undefined;
+  try {
+    const pathname = htmlFilePath.startsWith('file://')
+      ? decodeURIComponent(new URL(htmlFilePath).pathname)
+      : htmlFilePath;
+    const dir = path.dirname(pathname);
+    if (dir && path.isAbsolute(dir)) return dir;
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
 export function resolveCwdForTurn(
   workspacePaths: string[],
-  htmlFilePath?: string
+  htmlFilePath?: string,
+  readOnly = true,
+  sandboxDir?: string
 ): string {
   if (workspacePaths.length > 0) return workspacePaths[0];
-  if (htmlFilePath) {
-    try {
-      const pathname = htmlFilePath.startsWith('file://')
-        ? decodeURIComponent(new URL(htmlFilePath).pathname)
-        : htmlFilePath;
-      const dir = path.dirname(pathname);
-      if (dir && path.isAbsolute(dir)) return dir;
-    } catch {
-      // fall through
-    }
-  }
-  return os.tmpdir();
+  // In read-only mode with NO bound repo, run in an empty sandbox directory so CLI agents
+  // never waste 15+ tool calls scanning 5,000-line local .html notes folders!
+  if (readOnly && sandboxDir) return sandboxDir;
+  const htmlDir = resolveHtmlFileDir(htmlFilePath);
+  if (htmlDir) return htmlDir;
+  return sandboxDir || os.tmpdir();
 }
 
 export function composeContextualPrompt(
   req: ChatTurnRequest,
-  opts: { readOnly: boolean; hasRepo: boolean; isFollowupTurnInSameProcess: boolean }
+  opts: {
+    readOnly: boolean;
+    hasRepo: boolean;
+    isFollowupTurnInSameProcess: boolean;
+    imagePaths?: string[];
+  }
 ): string {
   const ctx = req.htmlContext;
+  const imagePaths = opts.imagePaths || [];
+  const userQuestion =
+    req.prompt.trim() ||
+    (imagePaths.length > 0 ? '请仔细查看我附带的截图并结合上下文进行解析说明。' : '');
+
   const roGuard = opts.readOnly
     ? opts.hasRepo
-      ? '（只读考证模式：请结合关联代码仓库检索真实源码并给出文件名与行号依据，严禁修改任何文件。）'
-      : '（当前未绑定外部代码仓库：请直接基于选中的 HTML 段落内容与技术原理作答，不要在无关目录盲目搜索源码文件，严禁修改任何文件。）'
+      ? '（侧栏只读考证模式：请结合关联代码仓库检索真实源码并给出文件名与行号依据；请直接在对话中输出结论/图表，严禁修改任何文件，也无需自行读取或编辑本地 HTML 页面——用户点击回答下方「钉入便签」即可自动写入 HTML。）'
+      : '（侧栏只读对话模式 · 未绑定外部代码仓库：请直接基于下方附带的段落/截图与技术原理在对话中快速作答或绘制图表；切勿自行扫描或修改本地 HTML 文件——用户点击回答下方「钉入便签」即可一键嵌入页面。）'
     : '';
 
+  const followupRoHint =
+    opts.readOnly && opts.isFollowupTurnInSameProcess
+      ? '（提醒：当前仍为侧栏只读对话模式，请直接在回复中输出内容或时序图，切勿自行读取/修改本地 HTML 文件；用户可通过侧栏「钉入便签」按钮一键嵌入页面。）'
+      : '';
+
+  const imageSection =
+    imagePaths.length > 0
+      ? [
+          '【附带截图文件（已授权挂载在工作区目录内，请直接调用图片读取工具如 read_file / Read 查看图像内容后再作答）】：',
+          ...imagePaths.map((p, idx) => `- 截图 ${idx + 1}: ${p}`)
+        ].join('\n')
+      : '';
+
   if (!ctx || (!ctx.selectedText && !ctx.surroundingText)) {
-    return opts.isFollowupTurnInSameProcess || !roGuard
-      ? req.prompt
-      : `${roGuard}\n\n${req.prompt}`;
+    const simpleParts: string[] = [];
+    if (imageSection) simpleParts.push(imageSection);
+    if (!opts.isFollowupTurnInSameProcess && roGuard) {
+      simpleParts.push(roGuard);
+    } else if (followupRoHint) {
+      simpleParts.push(followupRoHint);
+    }
+    simpleParts.push(userQuestion);
+    return simpleParts.filter(Boolean).join('\n\n');
   }
 
   const parts: string[] = [];
@@ -77,8 +121,13 @@ export function composeContextualPrompt(
   if (!opts.isFollowupTurnInSameProcess && ctx.surroundingText && ctx.surroundingText !== ctx.selectedText) {
     parts.push(`- 所在段落上下文：\n"""\n${ctx.surroundingText}\n"""`);
   }
-  if (roGuard) parts.push(`\n${roGuard}`);
-  parts.push(`\n问题：${req.prompt}`);
+  if (imageSection) parts.push(`\n${imageSection}`);
+  if (!opts.isFollowupTurnInSameProcess && roGuard) {
+    parts.push(`\n${roGuard}`);
+  } else if (followupRoHint) {
+    parts.push(`\n${followupRoHint}`);
+  }
+  parts.push(`\n问题：${userQuestion}`);
   return parts.join('\n');
 }
 
@@ -105,6 +154,7 @@ export function buildPersistentCliInvocation(
       '--output-format=stream-json',
       '--disable-slash-commands'
     ];
+    if (!readOnly) args.push('--mode=accept-edits');
     if (agent.model) args.push(`--model=${agent.model}`);
     for (const dir of workspacePaths) {
       args.push('--add-dir', dir);
@@ -123,7 +173,7 @@ export function buildPersistentCliInvocation(
     '--output-format',
     'stream-json'
   ];
-  if (readOnly) args.push('--permission-mode', 'plan');
+  args.push('--permission-mode', readOnly ? 'plan' : 'acceptEdits');
   if (agent.model) args.push('--model', agent.model);
   for (const dir of workspacePaths) {
     args.push('--add-dir', dir);
@@ -138,7 +188,8 @@ export function buildCliInvocation(
   workspacePaths: string[],
   readOnly: boolean,
   sessionId?: string,
-  fallbackCwd?: string
+  fallbackCwd?: string,
+  imagePaths: string[] = []
 ): BuiltCliInvocation {
   const primaryCwd = workspacePaths[0] || fallbackCwd || process.cwd();
   const id = agent.id.toLowerCase();
@@ -152,7 +203,8 @@ export function buildCliInvocation(
         return token
           .replace(/\{\{prompt\}\}/g, fullPrompt)
           .replace(/\{\{workspace\}\}/g, primaryCwd)
-          .replace(/\{\{sessionId\}\}/g, sessionId || '');
+          .replace(/\{\{sessionId\}\}/g, sessionId || '')
+          .replace(/\{\{images\}\}/g, imagePaths.join(' '));
       })
       .filter((t) => t.length > 0);
     return {
@@ -198,6 +250,9 @@ export function buildCliInvocation(
     const args: string[] = ['run', '--format', 'json'];
     if (agent.model) args.push('--model', agent.model);
     if (sessionId) args.push('--session', sessionId);
+    for (const img of imagePaths) {
+      args.push('-f', img);
+    }
     args.push(fullPrompt);
     return { command: agent.command, args, cwd: primaryCwd };
   }
@@ -216,9 +271,10 @@ export function buildCliInvocation(
 
   // 5. OpenAI Codex (`codex`)
   if (cmdBase === 'codex' || id === 'codex') {
+    const imgArgs = imagePaths.flatMap((img) => ['-i', img]);
     const args: string[] = sessionId
-      ? ['exec', 'resume', sessionId, '--json', '-']
-      : ['exec', '--json', ...(readOnly ? ['--sandbox', 'read-only'] : []), '-'];
+      ? ['exec', 'resume', sessionId, '--json', ...imgArgs, '-']
+      : ['exec', '--json', ...(readOnly ? ['--sandbox', 'read-only'] : []), ...imgArgs, '-'];
     if (agent.model) args.push('-m', agent.model);
     return { command: agent.command, args, stdinText: fullPrompt, cwd: primaryCwd };
   }
@@ -565,6 +621,7 @@ interface PersistentCliSession {
   turnCount: number;
   lastSelectedQuote?: string;
   sawShellSentinel: boolean;
+  pendingStdinLines: { line: string; cb: (err?: Error | null) => void }[];
   activeTurn: ActiveTurnHandler | null;
   idleTimer: NodeJS.Timeout;
   dead: boolean;
@@ -657,6 +714,7 @@ function spawnPersistentSession(
     sessionId: initialSessionId,
     turnCount: 0,
     sawShellSentinel: !proxyExec.shellInitCommand,
+    pendingStdinLines: [],
     activeTurn: null,
     idleTimer: setTimeout(() => {}, SESSION_IDLE_TTL_MS),
     dead: false
@@ -668,6 +726,10 @@ function spawnPersistentSession(
     if (!sess.sawShellSentinel) {
       if (line.includes(SHELL_STDOUT_SENTINEL)) {
         sess.sawShellSentinel = true;
+        while (sess.pendingStdinLines.length > 0) {
+          const item = sess.pendingStdinLines.shift()!;
+          sess.child.stdin.write(item.line, item.cb);
+        }
       }
       return;
     }
@@ -762,14 +824,17 @@ async function runPersistentTurn(
   kind: 'agy-stream' | 'claude-stream',
   req: ChatTurnRequest,
   workspacePaths: string[],
+  allowedDirs: string[],
+  imagePaths: string[],
   readOnly: boolean,
+  sandboxDir: string,
   onEvent: (event: ChatStreamEvent) => void,
   signal?: AbortSignal
 ): Promise<{ fullText: string; sessionId?: string }> {
   const dialogId = req.dialogId!;
   const proxyExec = await resolveProxyForAgent(config, agent, req.proxyOverride);
-  const cwd = resolveCwdForTurn(workspacePaths, req.htmlContext?.filePath);
-  const fingerprint = `${agent.id}::${proxyExec.effectiveMode}::${proxyExec.proxyActive}::${workspacePaths.join(',')}::${readOnly}`;
+  const cwd = resolveCwdForTurn(workspacePaths, req.htmlContext?.filePath, readOnly, sandboxDir);
+  const fingerprint = `${agent.id}::${proxyExec.effectiveMode}::${proxyExec.proxyActive}::${allowedDirs.join(',')}::${cwd}::${readOnly}`;
 
   let sess = persistentSessions.get(dialogId);
   let reusedProcess = false;
@@ -786,7 +851,7 @@ async function runPersistentTurn(
     const inv = buildPersistentCliInvocation(
       agent,
       kind,
-      workspacePaths,
+      allowedDirs,
       readOnly,
       cwd,
       req.sessionId
@@ -802,6 +867,13 @@ async function runPersistentTurn(
     );
   }
 
+  if (imagePaths.length > 0) {
+    onEvent({
+      type: 'status',
+      label: `已挂载 ${imagePaths.length} 张截图 (${imagePaths.map((p) => path.basename(p)).join(', ')})`
+    });
+  }
+
   // Only include selected quote header if it's Turn 1 OR the user selected a DIFFERENT quote on the page!
   const currentQuote = req.htmlContext?.selectedText || '';
   const quoteChanged = Boolean(currentQuote && currentQuote !== sess.lastSelectedQuote);
@@ -815,7 +887,8 @@ async function runPersistentTurn(
     {
       readOnly,
       hasRepo: workspacePaths.length > 0,
-      isFollowupTurnInSameProcess: reusedProcess
+      isFollowupTurnInSameProcess: reusedProcess,
+      imagePaths
     }
   );
 
@@ -884,7 +957,7 @@ async function runPersistentTurn(
             message: { role: 'user', content: promptForThisTurn }
           });
 
-    activeSess.child.stdin.write(wirePayload + '\n', (err) => {
+    const writeCb = (err?: Error | null) => {
       if (err) {
         signal?.removeEventListener('abort', onAbort);
         activeSess.activeTurn = null;
@@ -892,7 +965,13 @@ async function runPersistentTurn(
         onEvent({ type: 'error', message: `写入常驻 CLI stdin 失败: ${err.message}` });
         reject(err);
       }
-    });
+    };
+
+    if (activeSess.sawShellSentinel) {
+      activeSess.child.stdin.write(wirePayload + '\n', writeCb);
+    } else {
+      activeSess.pendingStdinLines.push({ line: wirePayload + '\n', cb: writeCb });
+    }
   });
 }
 
@@ -908,7 +987,14 @@ export async function runAgentChatStream(
   }
 
   const workspacePaths = resolveWorkspacePaths(config, req.repoAliases);
+  const screenshotsDir = await ensureScreenshotsDir();
+  const sandboxDir = await ensureSandboxWorkspaceDir();
   const readOnly = req.readOnly ?? agent.readOnlyDefault ?? true;
+  const htmlDir = !readOnly ? resolveHtmlFileDir(req.htmlContext?.filePath) : undefined;
+  const allowedDirs = Array.from(
+    new Set([...workspacePaths, screenshotsDir, ...(htmlDir ? [htmlDir] : [])])
+  );
+  const imagePaths = await materializeImageAttachments(req.images);
 
   // Use persistent live CLI process whenever `dialogId` is present and CLI supports stream-json stdio!
   const persistentKind = req.dialogId ? supportsPersistentStream(agent) : null;
@@ -919,14 +1005,29 @@ export async function runAgentChatStream(
       persistentKind,
       req,
       workspacePaths,
+      allowedDirs,
+      imagePaths,
       readOnly,
+      sandboxDir,
       onEvent,
       signal
     );
   }
 
+  if (imagePaths.length > 0) {
+    onEvent({
+      type: 'status',
+      label: `已挂载 ${imagePaths.length} 张截图 (${imagePaths.map((p) => path.basename(p)).join(', ')})`
+    });
+  }
+
   // Fallback one-shot execution (for standalone distill / verify / CLIs without stream-json stdin)
-  const fallbackCwd = resolveCwdForTurn(workspacePaths, req.htmlContext?.filePath);
+  const fallbackCwd = resolveCwdForTurn(
+    workspacePaths,
+    req.htmlContext?.filePath,
+    readOnly,
+    sandboxDir
+  );
   const fullPrompt = composeContextualPrompt(
     {
       ...req,
@@ -935,16 +1036,18 @@ export async function runAgentChatStream(
     {
       readOnly,
       hasRepo: workspacePaths.length > 0,
-      isFollowupTurnInSameProcess: Boolean(req.sessionId)
+      isFollowupTurnInSameProcess: Boolean(req.sessionId),
+      imagePaths
     }
   );
   const invocation = buildCliInvocation(
     agent,
     fullPrompt,
-    workspacePaths,
+    allowedDirs,
     readOnly,
     req.sessionId,
-    fallbackCwd
+    fallbackCwd,
+    imagePaths
   );
   const proxyExec = await resolveProxyForAgent(config, agent, req.proxyOverride);
 
