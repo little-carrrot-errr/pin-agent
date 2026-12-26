@@ -24,6 +24,7 @@ interface TurnItem {
   text: string;
   thoughts: string;
   steps: TraceStep[];
+  elapsedSec?: number;
   streaming?: boolean;
   error?: string;
 }
@@ -94,7 +95,7 @@ let activeAnchor: TextQuoteAnchor | null = null;
 let turns: TurnItem[] = [];
 let cliLogs: { cls: string; text: string }[] = [];
 let isStreaming = false;
-let activePort: chrome.runtime.Port | null = null;
+let activeStreamAbort: AbortController | null = null;
 
 const PROXY_LABELS: Record<AgentProxyMode, string> = {
   auto: '智能代理',
@@ -539,11 +540,24 @@ promptInput.addEventListener('keydown', (e) => {
 
 btnSend.addEventListener('click', () => {
   if (isStreaming) {
-    activePort?.postMessage({ type: 'abort' });
+    activeStreamAbort?.abort();
   } else {
     sendTurn();
   }
 });
+
+async function getBridgeAuthInfo(): Promise<{ baseUrl: string; headers: Record<string, string> }> {
+  const stored = await chrome.storage.local.get(['bridgeUrl', 'bridgeToken']);
+  const baseUrl = String(stored.bridgeUrl || 'http://127.0.0.1:17321').replace(/\/+$/, '');
+  const token = String(stored.bridgeToken || '').trim();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Pin-Agent-Client': 'extension',
+    'X-Pin-Agent-Extension-Id': chrome.runtime.id
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return { baseUrl, headers };
+}
 
 async function sendTurn(): Promise<void> {
   const prompt = promptInput.value.trim();
@@ -575,6 +589,7 @@ async function sendTurn(): Promise<void> {
     text: '',
     thoughts: '',
     steps: [],
+    elapsedSec: 0,
     streaming: true
   };
   turns.push(assistant);
@@ -603,106 +618,154 @@ async function sendTurn(): Promise<void> {
     `>>> 发送提问 [${selectedAgentId}] dialog=${currentDialogId} repo=${selectedRepoAlias || 'none'}`
   );
 
-  const port = chrome.runtime.connect({ name: 'pin-agent-chat' });
-  activePort = port;
+  // Stream SSE directly from Side Panel (chrome-extension:// origin) — immune to MV3 30s Service Worker idle kills!
+  const ac = new AbortController();
+  activeStreamAbort = ac;
 
-  port.onMessage.addListener((msg) => {
-    if (msg?.type === 'event') {
-      const ev = msg.event as ChatStreamEvent;
-      switch (ev.type) {
-        case 'meta': {
-          connDot.className = 'conn-dot ok';
-          connText.textContent = ev.reusedProcess
-            ? `常驻 PID ${ev.pid}`
-            : ev.proxyActive
-              ? '代理运行'
-              : '直连运行';
-          connText.title = `${ev.commandPreview} | ${ev.proxyDetail}`;
-          appendLog('meta', `${ev.commandPreview} | ${ev.proxyDetail}`);
-          break;
-        }
-        case 'session': {
-          sessionId = ev.sessionId;
-          appendLog('meta', `会话 ID: ${ev.sessionId}`);
-          break;
-        }
-        case 'status': {
-          assistant.steps.push({ kind: 'status', label: ev.label, done: true });
-          appendLog('meta', `STATUS: ${ev.label}`);
-          renderAll();
-          break;
-        }
-        case 'thought': {
-          assistant.thoughts += ev.delta;
-          appendLog('meta', `THINK: ${ev.delta}`);
-          renderAll();
-          break;
-        }
-        case 'tool': {
-          const baseLabel = ev.summary ? `${ev.name} · ${ev.summary}` : ev.name;
-          if (ev.state === 'done') {
-            const extra = [
-              ev.output ? ev.output : '',
-              typeof ev.durationSec === 'number' ? `${ev.durationSec.toFixed(2)}s` : ''
-            ]
-              .filter(Boolean)
-              .join(' · ');
-            // Update matching in-flight step if present
-            const existing = [...assistant.steps]
-              .reverse()
-              .find((s) => s.kind === 'tool' && !s.done && s.label.startsWith(ev.name));
-            if (existing) {
-              existing.done = true;
-              existing.detail = extra || undefined;
-            } else {
-              assistant.steps.push({
-                kind: 'tool',
-                label: baseLabel,
-                done: true,
-                detail: extra || undefined
-              });
-            }
-            appendLog('tool', `TOOL DONE: ${baseLabel}${extra ? ` -> ${extra}` : ''}`);
+  const handleStreamEvent = (ev: ChatStreamEvent) => {
+    switch (ev.type) {
+      case 'meta': {
+        connDot.className = 'conn-dot ok';
+        connText.textContent = ev.reusedProcess
+          ? `常驻 PID ${ev.pid}`
+          : ev.proxyActive
+            ? '代理运行'
+            : '直连运行';
+        connText.title = `${ev.commandPreview} | ${ev.proxyDetail}`;
+        appendLog('meta', `${ev.commandPreview} | ${ev.proxyDetail}`);
+        break;
+      }
+      case 'heartbeat': {
+        assistant.elapsedSec = ev.elapsedSec;
+        renderAll();
+        break;
+      }
+      case 'session': {
+        sessionId = ev.sessionId;
+        appendLog('meta', `会话 ID: ${ev.sessionId}`);
+        break;
+      }
+      case 'status': {
+        assistant.steps.push({ kind: 'status', label: ev.label, done: true });
+        appendLog('meta', `STATUS: ${ev.label}`);
+        renderAll();
+        break;
+      }
+      case 'thought': {
+        assistant.thoughts += ev.delta;
+        appendLog('meta', `THINK: ${ev.delta}`);
+        renderAll();
+        break;
+      }
+      case 'tool': {
+        const baseLabel = ev.summary ? `${ev.name} · ${ev.summary}` : ev.name;
+        if (ev.state === 'done') {
+          const extra = [
+            ev.output ? ev.output : '',
+            typeof ev.durationSec === 'number' ? `${ev.durationSec.toFixed(2)}s` : ''
+          ]
+            .filter(Boolean)
+            .join(' · ');
+          const existing = [...assistant.steps]
+            .reverse()
+            .find((s) => s.kind === 'tool' && !s.done && s.label.startsWith(ev.name));
+          if (existing) {
+            existing.done = true;
+            existing.detail = extra || undefined;
           } else {
-            assistant.steps.push({ kind: 'tool', label: baseLabel, done: false });
-            appendLog('tool', `TOOL CALL: ${baseLabel}`);
+            assistant.steps.push({
+              kind: 'tool',
+              label: baseLabel,
+              done: true,
+              detail: extra || undefined
+            });
           }
-          renderAll();
-          break;
+          appendLog('tool', `TOOL DONE: ${baseLabel}${extra ? ` -> ${extra}` : ''}`);
+        } else {
+          assistant.steps.push({ kind: 'tool', label: baseLabel, done: false });
+          appendLog('tool', `TOOL CALL: ${baseLabel}`);
         }
-        case 'raw': {
-          appendLog(ev.stream === 'stderr' ? 'err' : '', `[${ev.stream}] ${ev.line}`);
-          break;
-        }
-        case 'delta': {
-          assistant.text += ev.text;
-          renderAll();
-          break;
-        }
-        case 'error': {
-          assistant.error = ev.message;
-          appendLog('err', `ERROR: ${ev.message}`);
-          renderAll();
-          break;
-        }
-        case 'done': {
-          if (ev.sessionId) sessionId = ev.sessionId;
-          if (ev.fullText && !assistant.text) assistant.text = ev.fullText;
-          for (const s of assistant.steps) s.done = true;
-          appendLog('meta', `<<< 本轮完成 (${assistant.text.length} chars)`);
-          break;
+        renderAll();
+        break;
+      }
+      case 'raw': {
+        appendLog(ev.stream === 'stderr' ? 'err' : '', `[${ev.stream}] ${ev.line}`);
+        break;
+      }
+      case 'delta': {
+        assistant.text += ev.text;
+        renderAll();
+        break;
+      }
+      case 'error': {
+        assistant.error = ev.message;
+        appendLog('err', `ERROR: ${ev.message}`);
+        renderAll();
+        break;
+      }
+      case 'done': {
+        if (ev.sessionId) sessionId = ev.sessionId;
+        if (ev.fullText && !assistant.text) assistant.text = ev.fullText;
+        for (const s of assistant.steps) s.done = true;
+        appendLog('meta', `<<< 本轮完成 (${assistant.text.length} chars)`);
+        break;
+      }
+    }
+  };
+
+  try {
+    const { baseUrl, headers } = await getBridgeAuthInfo();
+    const resp = await fetch(`${baseUrl}/api/chat/stream`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: ac.signal
+    });
+
+    if (!resp.ok || !resp.body) {
+      const errJson = await resp.json().catch(() => ({}));
+      throw new Error(errJson?.error || `Bridge HTTP ${resp.status}`);
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let sepIdx: number;
+      while ((sepIdx = buffer.indexOf('\n\n')) >= 0) {
+        const frame = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        for (const line of frame.split('\n')) {
+          if (line.startsWith('data:')) {
+            const jsonStr = line.slice(5).trim();
+            if (!jsonStr) continue;
+            try {
+              handleStreamEvent(JSON.parse(jsonStr) as ChatStreamEvent);
+            } catch {
+              // ignore malformed chunk
+            }
+          }
         }
       }
-    } else if (msg?.type === 'stream-closed') {
-      assistant.streaming = false;
-      for (const s of assistant.steps) s.done = true;
-      setStreamingState(false);
-      renderAll();
-      port.disconnect();
     }
-  });
-
-  port.postMessage({ type: 'start', payload });
+  } catch (err: any) {
+    if (!ac.signal.aborted) {
+      assistant.error = `流式连接中断: ${err?.message || String(err)}`;
+      appendLog('err', assistant.error);
+    } else {
+      appendLog('meta', '已手动停止当前生成');
+    }
+  } finally {
+    activeStreamAbort = null;
+    assistant.streaming = false;
+    for (const s of assistant.steps) s.done = true;
+    setStreamingState(false);
+    renderAll();
+  }
 }
 
 function setStreamingState(streaming: boolean): void {
@@ -788,9 +851,11 @@ function renderAll(): void {
       const lastStep =
         t.steps[t.steps.length - 1]?.label ||
         (t.thoughts ? '模型思考中...' : '正在连接常驻 CLI 进程...');
+      const elapsedSuffix =
+        t.streaming && t.elapsedSec && t.elapsedSec > 0 ? ` (${t.elapsedSec}s)` : '';
       const toolStepsCount = t.steps.filter((s) => s.kind === 'tool').length;
       const summaryText = t.streaming
-        ? lastStep
+        ? `${lastStep}${elapsedSuffix}`
         : toolStepsCount > 0
           ? `已执行 ${toolStepsCount} 次工具调用 (${lastStep})`
           : lastStep;

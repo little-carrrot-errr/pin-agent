@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -235,6 +236,47 @@ export interface StreamParserState {
   fullText: string;
   sessionId?: string;
   turnDone?: boolean;
+  emittedThoughtStepIndices?: Set<number>;
+}
+
+async function emitNewAgyTranscriptThoughts(
+  sessionId: string | undefined,
+  state: StreamParserState,
+  onEvent: (ev: ChatStreamEvent) => void
+): Promise<void> {
+  if (!sessionId) return;
+  try {
+    const transcriptPath = path.join(
+      os.homedir(),
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      sessionId,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl'
+    );
+    const raw = await fs.readFile(transcriptPath, 'utf8');
+    if (!state.emittedThoughtStepIndices) {
+      state.emittedThoughtStepIndices = new Set<number>();
+    }
+    for (const line of raw.split(/\r?\n/)) {
+      const t = line.trim();
+      if (!t.startsWith('{')) continue;
+      const entry = JSON.parse(t);
+      if (
+        typeof entry.step_index === 'number' &&
+        typeof entry.thinking === 'string' &&
+        entry.thinking.trim() &&
+        !state.emittedThoughtStepIndices.has(entry.step_index)
+      ) {
+        state.emittedThoughtStepIndices.add(entry.step_index);
+        onEvent({ type: 'thought', delta: entry.thinking.trim() + '\n' });
+      }
+    }
+  } catch {
+    // ignore if transcript not flushed yet
+  }
 }
 
 function summarizeToolParameters(params?: Record<string, any>): string | undefined {
@@ -643,6 +685,9 @@ function spawnPersistentSession(
     }
     for (const ev of parsed) {
       active.onEvent(ev);
+    }
+    if (sess.kind === 'agy-stream' && sess.sessionId && !active.state.turnDone) {
+      void emitNewAgyTranscriptThoughts(sess.sessionId, active.state, active.onEvent);
     }
 
     if (active.state.turnDone) {

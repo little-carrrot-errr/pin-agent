@@ -142,6 +142,7 @@ export type ChatStreamEvent =
       commandPreview: string;
     }
   | { type: 'session'; sessionId: string }
+  | { type: 'heartbeat'; elapsedSec: number }
   | { type: 'status'; label: string }
   | { type: 'thought'; delta: string }
   | {

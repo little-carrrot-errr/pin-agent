@@ -311,12 +311,21 @@ export async function startBridgeServer(opts?: {
         });
 
         let emittedError = false;
+        const startedAt = Date.now();
         const writeEvent = (ev: any) => {
           if (ev?.type === 'error') emittedError = true;
           if (!res.writableEnded) {
             res.write(`data: ${JSON.stringify(ev)}\n\n`);
           }
         };
+
+        // Emit SSE heartbeat every 2s so UI displays live elapsed thinking time and connections never idle-timeout
+        const heartbeatTimer = setInterval(() => {
+          writeEvent({
+            type: 'heartbeat',
+            elapsedSec: Math.round((Date.now() - startedAt) / 1000)
+          });
+        }, 2000);
 
         try {
           await runAgentChatStream(config, body, writeEvent, ac.signal);
@@ -325,6 +334,7 @@ export async function startBridgeServer(opts?: {
             writeEvent({ type: 'error', message: err?.message || String(err) });
           }
         } finally {
+          clearInterval(heartbeatTimer);
           if (!res.writableEnded) res.end();
         }
         return;
