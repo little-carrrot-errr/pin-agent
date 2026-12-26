@@ -138,7 +138,7 @@ export async function startBridgeServer(opts?: {
       sendJson(res, 200, {
         ok: true,
         service: 'pin-agent-bridge',
-        version: '0.4.0',
+        version: '0.4.2',
         inFlightStreams
       });
       return;

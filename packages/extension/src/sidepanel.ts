@@ -1396,8 +1396,8 @@ function renderAll(): void {
     const notice = document.createElement('div');
     notice.className = 'offline-notice';
     notice.innerHTML =
-      `<strong>本地守护桥未启动</strong><br>在终端运行启动命令后点击重连：` +
-      `<code>cd /Users/dongzhe/projects/pin-agent && pnpm start:bridge</code>` +
+      `<strong>本地守护桥未启动</strong><br>在项目目录运行启动或自启服务命令后点击重连：` +
+      `<code>node packages/bridge/dist/cli.js service install</code>` +
       `<button id="btnRetry" class="act-chip primary" type="button">重新连接</button>`;
     chatView.appendChild(notice);
     notice.querySelector('#btnRetry')?.addEventListener('click', async () => {

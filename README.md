@@ -29,9 +29,11 @@ When reading local `.html` technical books, offline documentation, arXiv HTML pa
   - Surgically patches only the target sentence and injects a **~4KB zero-dependency vanilla CSS+JS runtime** into the `.html` file (with automatic `.pin-backup/` snapshots).
   - Drop the `.html` file onto **iCloud, Google Drive, OneDrive, Notion/Feishu, or open on mobile**: all highlights, `📌` sticky notes, themes (`Amber`, `Clean Light/Dark`, `Academic Margin`), and TOC navigation work natively offline without the extension!
   - **Privacy by Design**: Proxy credentials and machine-local paths (`/Users/you/...`) stay strictly in `~/.pin-agent/config.json` (`0600`). Only logical repo aliases (`data-repo="my-service"`) and relative file citations are written into HTML.
-- **🔒 Safe by Default**:
+- **🔒 Dual-Mode Safety (`🔒 Read-Only Q&A` ↔ `✏️ Direct HTML Edit`) & 1-Click Diagnostics**:
   - Loopback-only (`127.0.0.1`) Bridge protected by Extension Origin + custom preflight guard against web CSRF / DNS rebinding.
-  - Defaults to **Read-Only Codebase Inspection Mode** (`--mode plan` / `--permission-mode plan` / `--approval-mode plan` / `--sandbox read-only`) so Q&A never accidentally mutates your source repository.
+  - **`🔒 Read-Only Q&A` (Default)**: Engine-enforced write block (`deny: ["write_file(*)"]`) + `0ms` instant sticky-note prefill (including Markdown tables) + `~3s` pre-warmed lightweight AI note distillation.
+  - **`✏️ Direct HTML Edit`**: Pre-calculates exact target line numbers in large `.html` files so CLI agents surgically inject inline `<svg>` diagrams & tables in 1 step, with automatic `.pin-backup/` snapshots, scroll-preserving live browser reload, and 1-click **Undo**.
+  - **1-Click Masked Diagnostic Bundle**: Export or copy full sanitized CLI stream + Bridge diagnostics (`.log`) with automatic proxy credential masking.
 
 ---
 
