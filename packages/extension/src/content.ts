@@ -1420,6 +1420,8 @@ interface PickCandidate {
       const result = scrollToAndHighlightAnchor({
         anchor: msg.anchor as TextQuoteAnchor | undefined,
         noteId: typeof msg.noteId === 'string' ? msg.noteId : undefined,
+        elementId: typeof msg.elementId === 'string' ? msg.elementId : undefined,
+        expandNote: Boolean(msg.expandNote),
         sectionHeading: typeof msg.sectionHeading === 'string' ? msg.sectionHeading : undefined
       });
       sendResponse({ ok: true, ...result });
@@ -1579,9 +1581,11 @@ interface PickCandidate {
   function scrollToAndHighlightAnchor(opts: {
     anchor?: TextQuoteAnchor;
     noteId?: string;
+    elementId?: string;
+    expandNote?: boolean;
     sectionHeading?: string;
-  }): { matched: boolean; tier: 'note' | 'text' | 'heading' | 'none' } {
-    // Tier 1: Explicit sticky note ID
+  }): { matched: boolean; tier: 'note' | 'element' | 'text' | 'heading' | 'none' } {
+    // Tier 1a: Explicit sticky note ID
     if (opts.noteId) {
       const mark = document.querySelector(
         `mark.pa-highlight[data-note="${CSS.escape(opts.noteId)}"]`
@@ -1590,11 +1594,13 @@ interface PickCandidate {
         `button[data-note="${CSS.escape(opts.noteId)}"]`
       ) as HTMLElement | null;
       const card = document.getElementById(opts.noteId);
-      const target = mark || refBtn || card;
+      const target = (opts.expandNote && card ? card : null) || mark || refBtn || card;
       if (target) {
         revealCollapsedAncestors(target);
-        if (card && card.hidden && target === card) {
+        if (card && card.hidden && (opts.expandNote || target === card)) {
           card.hidden = false;
+          refBtn?.classList.add('is-open');
+          refBtn?.setAttribute('aria-expanded', 'true');
         }
         target.scrollIntoView({ behavior: 'smooth', block: 'center' });
         if (mark) {
@@ -1604,6 +1610,26 @@ interface PickCandidate {
         }
         flashSpotlightOnTarget(() => target.getBoundingClientRect());
         return { matched: true, tier: 'note' };
+      }
+    }
+
+    // Tier 1b: Explicit modified DOM element ID (e.g. newly added diagram, section, or table)
+    if (opts.elementId) {
+      const el = document.getElementById(opts.elementId);
+      if (el && !/^(script|style|noscript|defs|marker)$/i.test(el.tagName)) {
+        revealCollapsedAncestors(el);
+        if (
+          (el as HTMLElement).hidden &&
+          (el.classList.contains('pa-sticky-note') || el.classList.contains('sticky-note'))
+        ) {
+          (el as HTMLElement).hidden = false;
+          const btn = document.querySelector(`button[data-note="${CSS.escape(opts.elementId)}"]`);
+          btn?.classList.add('is-open');
+          btn?.setAttribute('aria-expanded', 'true');
+        }
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        flashSpotlightOnTarget(() => el.getBoundingClientRect());
+        return { matched: true, tier: 'element' };
       }
     }
 

@@ -409,32 +409,54 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg?.type === 'ext:jumpToHtmlAnchor') {
     (async () => {
-      const stripHash = (u?: string) => (u || '').split('#')[0];
-      const wantUrl = stripHash(msg.fileUrl);
+      const toBrowserUrl = (raw?: string): string => {
+        const v = (raw || '').trim();
+        if (!v) return '';
+        if (v.startsWith('/')) {
+          return encodeURI(`file://${v}`);
+        }
+        return v;
+      };
+      const normalizeUrlKey = (u?: string): string => {
+        const raw = toBrowserUrl(u).split('#')[0];
+        if (!raw) return '';
+        try {
+          return decodeURIComponent(raw);
+        } catch {
+          return raw;
+        }
+      };
+
+      const wantBrowserUrl = toBrowserUrl(msg.fileUrl).split('#')[0];
+      const wantKey = normalizeUrlKey(msg.fileUrl);
       let targetTab: chrome.tabs.Tab | undefined;
 
       if (msg.preferredTabId) {
         const t = await chrome.tabs.get(Number(msg.preferredTabId)).catch(() => null);
-        if (t && (!wantUrl || stripHash(t.url) === wantUrl)) {
+        if (t && (!wantKey || normalizeUrlKey(t.url) === wantKey)) {
           targetTab = t;
         }
       }
 
-      if (!targetTab && wantUrl) {
+      if (!targetTab && wantKey) {
         const allTabs = await chrome.tabs.query({});
-        targetTab = allTabs.find((t) => stripHash(t.url) === wantUrl);
+        targetTab = allTabs.find((t) => normalizeUrlKey(t.url) === wantKey);
       }
 
       if (!targetTab) {
         const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        if (activeTab && (!wantUrl || !wantUrl.startsWith('file://'))) {
+        if (activeTab && (!wantBrowserUrl || !wantBrowserUrl.startsWith('file://'))) {
           targetTab = activeTab;
         }
       }
 
       // If original local HTML tab was closed, reopen it automatically and wait for DOM ready!
-      if (!targetTab && wantUrl && (wantUrl.startsWith('file://') || wantUrl.startsWith('http://'))) {
-        const created = await chrome.tabs.create({ url: wantUrl, active: true });
+      if (
+        !targetTab &&
+        wantBrowserUrl &&
+        (wantBrowserUrl.startsWith('file://') || wantBrowserUrl.startsWith('http://'))
+      ) {
+        const created = await chrome.tabs.create({ url: wantBrowserUrl, active: true });
         targetTab = created;
         await new Promise<void>((resolve) => {
           const timeout = setTimeout(resolve, 2500);
@@ -463,6 +485,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           type: 'pin-agent:scroll-to-anchor',
           anchor: msg.anchor,
           noteId: msg.noteId,
+          elementId: msg.elementId,
+          expandNote: Boolean(msg.expandNote),
           sectionHeading: msg.sectionHeading
         })
         .catch((e: any) => ({ ok: false, error: e?.message || String(e) }));

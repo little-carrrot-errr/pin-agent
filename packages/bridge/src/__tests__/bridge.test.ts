@@ -43,7 +43,8 @@ import {
   type StreamParserState
 } from '../cli-runner.js';
 import {
-  applyNotePatchToHtmlString
+  applyNotePatchToHtmlString,
+  extractHtmlDiffLocator
 } from '../html-patcher.js';
 import { startBridgeServer } from '../server.js';
 
@@ -1004,5 +1005,39 @@ describe('Concise path compactor, fuzzy IDE badge resolver & active turns API (v
     } finally {
       await fs.rm(tmpTranscript, { force: true });
     }
+  });
+
+  it('extracts pinpoint diff locator (noteId, elementId, SVG/text anchor & line) after direct CLI HTML edit', () => {
+    const before = [
+      '<!DOCTYPE html>',
+      '<html><body>',
+      '<section id="b8">',
+      '  <h2>B8 · 分布式事务与最终一致性</h2>',
+      '  <div class="diagram-caption">面试选型口诀：跨外部机构长流程选 ④ Saga。</div>',
+      '</section>',
+      '</body></html>'
+    ].join('\n');
+
+    // Case 1: CLI inserted an inline sticky note (`#note-pa-acid-saga-tcc`)
+    const afterNote = before.replace(
+      '④ Saga。</div>',
+      '<mark class="pa-highlight" data-note="note-pa-acid-saga-tcc">④ Saga（ACD 缺 I）</mark>' +
+        '<button type="button" class="pa-note-ref" data-note="note-pa-acid-saga-tcc">📌 ACID 速记</button>' +
+        '<div class="sticky-note pa-sticky-note" id="note-pa-acid-saga-tcc" hidden><p>Saga 无冻结态</p></div></div>'
+    );
+    const locNote = extractHtmlDiffLocator(before, afterNote);
+    expect(locNote.noteId).toBe('note-pa-acid-saga-tcc');
+    expect(locNote.sectionHeading).toBe('B8 · 分布式事务与最终一致性');
+    expect(locNote.approxLine).toBe(5);
+
+    // Case 2: CLI inserted an ID-less <svg> diagram + table (ignores <defs><marker id="...">!)
+    const afterSvg = before.replace(
+      '</section>',
+      '  <div class="diagram-box"><svg><defs><marker id="arrow-def-1"/></defs><text>B+树三层千万级扇出对比图</text></svg></div>\n</section>'
+    );
+    const locSvg = extractHtmlDiffLocator(before, afterSvg);
+    expect(locSvg.elementId).toBeUndefined();
+    expect(locSvg.anchor?.exact).toContain('B+树三层千万级扇出对比图');
+    expect(locSvg.sectionHeading).toBe('B8 · 分布式事务与最终一致性');
   });
 });

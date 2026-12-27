@@ -34,6 +34,7 @@ import {
   ensureScreenshotsDir,
   materializeImageAttachments
 } from './config-store.js';
+import { extractHtmlDiffLocator } from './html-patcher.js';
 
 export interface BuiltCliInvocation {
   command: string;
@@ -1428,10 +1429,18 @@ export async function runAgentChatStream(
       const afterBuf = await fs.readFile(targetAbsHtml);
       const hashAfter = crypto.createHash('sha256').update(afterBuf).digest('hex');
       if (hashAfter !== preSnapshot.hashBefore) {
+        let locator = undefined;
+        try {
+          const beforeHtml = await fs.readFile(preSnapshot.backupPath, 'utf8');
+          locator = extractHtmlDiffLocator(beforeHtml, afterBuf.toString('utf8'));
+        } catch {
+          // ignore locator extraction error
+        }
         onEvent({
           type: 'html_modified',
           filePath: targetAbsHtml,
-          backupPath: preSnapshot.backupPath
+          backupPath: preSnapshot.backupPath,
+          locator
         });
       } else {
         // Clean up unused pre-edit backup if CLI didn't touch the HTML file

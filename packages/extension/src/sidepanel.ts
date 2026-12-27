@@ -10,6 +10,7 @@ import {
   type CliSessionHistoryTurn,
   type CliSessionSummary,
   type DistilledNoteDraft,
+  type HtmlModifiedLocator,
   type NoteTheme,
   type PinAgentConfig,
   type StickyNotePayload,
@@ -64,6 +65,7 @@ interface HtmlEditRecord {
   filePath: string;
   backupPath?: string;
   undone?: boolean;
+  locator?: HtmlModifiedLocator;
 }
 
 interface TurnItem {
@@ -1223,6 +1225,8 @@ function shortenModelDisplay(raw: string): string {
 async function jumpToOriginalHtml(opts: {
   anchor?: TextQuoteAnchor | null;
   noteId?: string;
+  elementId?: string;
+  expandNote?: boolean;
   sectionHeading?: string;
   fileUrl?: string;
 }): Promise<void> {
@@ -1233,6 +1237,8 @@ async function jumpToOriginalHtml(opts: {
       fileUrl: opts.fileUrl || targetFileUrl,
       anchor: opts.anchor || undefined,
       noteId: opts.noteId,
+      elementId: opts.elementId,
+      expandNote: opts.expandNote,
       sectionHeading: opts.sectionHeading
     })
     .catch(() => null);
@@ -2771,13 +2777,20 @@ function patchAssistantTurnExtrasDom(thread: ConversationThread, assistant: Turn
     if (assistant.htmlEdit.undone) {
       banner.innerHTML = `<span>⏪ 已撤销本次页面修改并还原原 HTML</span>`;
     } else {
+      const lineHint = assistant.htmlEdit.locator?.approxLine
+        ? `（约第 ${assistant.htmlEdit.locator.approxLine} 行）`
+        : '';
       banner.innerHTML = `
         <span>✅ 已原地写入左侧 HTML 并自动刷新</span>
         <span class="html-edited-actions">
+          <button type="button" class="act-chip primary" data-act="locate" title="平滑滚动并聚光灯高亮定位到本次修改的 HTML 位置${escapeHtml(lineHint)}">📍 定位修改处</button>
           <button type="button" class="act-chip" data-act="reload">🔄 刷新</button>
           ${assistant.htmlEdit.backupPath ? '<button type="button" class="act-chip" data-act="undo">⏪ 撤销修改</button>' : ''}
         </span>
       `;
+      banner
+        .querySelector('[data-act="locate"]')
+        ?.addEventListener('click', () => void locateDirectHtmlEdit(thread, assistant));
       banner
         .querySelector('[data-act="reload"]')
         ?.addEventListener('click', () => void reloadLeftHtmlTabPreserveScroll());
@@ -3286,7 +3299,8 @@ function createTurnEventDispatcher(
         assistant.htmlEdit = {
           filePath: ev.filePath,
           backupPath: ev.backupPath,
-          undone: false
+          undone: false,
+          locator: ev.locator
         };
         appendLog('meta', `HTML MODIFIED ON DISK: ${ev.filePath} (backup=${ev.backupPath || 'none'})`);
         void reloadLeftHtmlTabPreserveScroll();
@@ -3604,6 +3618,55 @@ async function reloadLeftHtmlTabPreserveScroll(): Promise<void> {
   if (!ack?.ok) {
     await chrome.tabs.reload(targetTabId).catch(() => {});
   }
+}
+
+async function locateDirectHtmlEdit(
+  thread: ConversationThread,
+  turn: TurnItem
+): Promise<void> {
+  if (!turn.htmlEdit) return;
+  let loc = turn.htmlEdit.locator;
+
+  // Retroactive on-demand diff lookup for turns recorded before v0.6.2 (when `.pin-backup` exists)
+  if (!loc && turn.htmlEdit.backupPath) {
+    try {
+      const { baseUrl, headers } = await getBridgeAuthInfo();
+      const resp = await fetch(`${baseUrl}/api/html/diff-locator`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          filePath: turn.htmlEdit.filePath,
+          backupPath: turn.htmlEdit.backupPath
+        })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data?.ok && data.locator) {
+        loc = data.locator as HtmlModifiedLocator;
+        turn.htmlEdit.locator = loc;
+        schedulePersistDialogState(false);
+      }
+    } catch {
+      // fall through to text / user-turn anchor heuristics
+    }
+  }
+
+  // Fallback heuristics: extract `#note-...` or `#id` mentioned in assistant summary or preceding user quote
+  const turnIdx = thread.turns.indexOf(turn);
+  const prevUser =
+    turnIdx > 0 && thread.turns[turnIdx - 1]?.role === 'user'
+      ? thread.turns[turnIdx - 1]
+      : undefined;
+  const noteIdFromText = turn.text.match(/#(note-[A-Za-z0-9_-]+)/)?.[1];
+  const elIdFromText = turn.text.match(/`#([A-Za-z][A-Za-z0-9_-]{2,})`/)?.[1];
+
+  await jumpToOriginalHtml({
+    fileUrl: turn.htmlEdit.filePath || prevUser?.attachedFileUrl || targetFileUrl,
+    noteId: loc?.noteId || noteIdFromText || prevUser?.attachedNoteId,
+    elementId: loc?.elementId || (elIdFromText !== noteIdFromText ? elIdFromText : undefined),
+    expandNote: true,
+    anchor: loc?.anchor || prevUser?.attachedAnchor || undefined,
+    sectionHeading: loc?.sectionHeading || prevUser?.attachedSectionHeading
+  });
 }
 
 async function undoDirectHtmlEdit(

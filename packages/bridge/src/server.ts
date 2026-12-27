@@ -36,7 +36,10 @@ import {
 } from './cli-runner.js';
 import { applyDiscoveryToConfig, discoverLocalEnvironment } from './discover.js';
 import { pickDirectoryNative, registerWorkspaceDirectory } from './finder-picker.js';
-import { saveStickyNoteToHtmlFile } from './html-patcher.js';
+import {
+  extractHtmlDiffLocator,
+  saveStickyNoteToHtmlFile
+} from './html-patcher.js';
 import { getModelCatalogForAgent } from './model-catalog.js';
 import { resolveSourceBadgeToRepoFile } from './path-compactor.js';
 import {
@@ -803,6 +806,29 @@ export async function startBridgeServer(opts?: {
         await fs.writeFile(tmpRestore, backupBuf);
         await fs.rename(tmpRestore, absHtml);
         sendJson(res, 200, { ok: true, restoredPath: absHtml });
+        return;
+      }
+
+      // POST /api/html/diff-locator (on-demand diff locator for historical direct-edit turns!)
+      if (req.method === 'POST' && url.pathname === '/api/html/diff-locator') {
+        const body = await readJsonBody<{ filePath: string; backupPath: string }>(req);
+        const absHtml = resolveLocalHtmlPath(body.filePath);
+        if (!absHtml || !body.backupPath || !path.isAbsolute(body.backupPath)) {
+          sendJson(res, 400, { ok: false, error: '无效的 HTML 或备份路径' });
+          return;
+        }
+        const expectedBackupDir = path.join(path.dirname(absHtml), '.pin-backup');
+        const resolvedBackup = path.resolve(body.backupPath);
+        if (!resolvedBackup.startsWith(path.resolve(expectedBackupDir) + path.sep)) {
+          sendJson(res, 403, { ok: false, error: '备份路径校验未通过' });
+          return;
+        }
+        const [beforeHtml, afterHtml] = await Promise.all([
+          fs.readFile(resolvedBackup, 'utf8'),
+          fs.readFile(absHtml, 'utf8')
+        ]);
+        const locator = extractHtmlDiffLocator(beforeHtml, afterHtml);
+        sendJson(res, 200, { ok: true, locator });
         return;
       }
 

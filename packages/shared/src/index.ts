@@ -1,4 +1,4 @@
-export const BRIDGE_VERSION = '0.6.1';
+export const BRIDGE_VERSION = '0.6.2';
 
 export type GlobalProxyMode = 'url' | 'shell';
 
@@ -238,7 +238,12 @@ export type ChatStreamEvent =
       durationSec?: number;
     }
   | { type: 'raw'; stream: 'stdout' | 'stderr'; line: string }
-  | { type: 'html_modified'; filePath: string; backupPath?: string }
+  | {
+      type: 'html_modified';
+      filePath: string;
+      backupPath?: string;
+      locator?: HtmlModifiedLocator;
+    }
   | { type: 'delta'; text: string }
   | { type: 'done'; fullText: string; sessionId?: string }
   | { type: 'error'; message: string };
@@ -260,6 +265,19 @@ export interface DistilledNoteDraft {
   sourceBadge?: string;
   leadHtml: string;
   bodyHtml: string;
+}
+
+export interface HtmlModifiedLocator {
+  /** Sticky note ID newly added or modified by CLI (e.g. 'note-pa-acid-saga-tcc') */
+  noteId?: string;
+  /** Visible DOM element ID newly added or modified by CLI (excluding <style>/<script>/<defs>) */
+  elementId?: string;
+  /** Visible text quote anchor extracted from the modified HTML slice (supports DOM text & inline <svg>) */
+  anchor?: TextQuoteAnchor;
+  /** Nearest preceding section heading (`h1..h4`) */
+  sectionHeading?: string;
+  /** Approximate 1-indexed line number of the modification */
+  approxLine?: number;
 }
 
 export interface SaveNoteToHtmlRequest {

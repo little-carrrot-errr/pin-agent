@@ -10,7 +10,12 @@ import {
 } from '@pin-agent/html-runtime';
 import { compactPathsInText, compactSourceReference } from './path-compactor.js';
 
-import type { NoteTheme, StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
+import type {
+  HtmlModifiedLocator,
+  NoteTheme,
+  StickyNotePayload,
+  TextQuoteAnchor
+} from '@pin-agent/shared';
 
 const ENTITY_MAP: Record<string, string> = {
   '&amp;': '&',
@@ -681,4 +686,169 @@ export async function saveStickyNoteToHtmlFile(opts: {
   await fs.rename(tmpPath, safePath);
 
   return { savedPath: safePath, backupPath };
+}
+
+const NON_VISUAL_ID_TAGS = new Set([
+  'style',
+  'script',
+  'noscript',
+  'meta',
+  'link',
+  'defs',
+  'marker',
+  'lineargradient',
+  'radialgradient',
+  'clippath',
+  'filter',
+  'mask',
+  'pattern',
+  'symbol'
+]);
+
+const IGNORED_RUNTIME_IDS = new Set([
+  PIN_AGENT_STYLE_ID,
+  PIN_AGENT_SCRIPT_ID,
+  'pin-agent-dock',
+  'pin-agent-ext-host'
+]);
+
+function extractVisibleTextFromHtmlFragment(fragment: string): string {
+  const cleaned = fragment
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style|noscript|defs)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
+    // Strip sticky-note action buttons / trigger chrome so `anchor.exact` matches regular page text or SVG text
+    .replace(
+      /<(div|button)\b[^>]*\bclass=["'][^"']*(?:pa-sticky-actions|pa-sticky-note|sticky-note|pa-note-ref|note-ref)[^"']*["'][^>]*>[\s\S]*?<\/\1\s*>/gi,
+      ' '
+    )
+    .replace(/<[^>]+>/g, ' ');
+  return decodeHtmlEntitiesSimple(cleaned).replace(/\s+/g, ' ').trim();
+}
+
+function decodeHtmlEntitiesSimple(s: string): string {
+  return s.replace(/&(?:[a-zA-Z0-9]+|#\d+|#x[0-9a-fA-F]+);/g, (ent) => {
+    const mapped = ENTITY_MAP[ent.toLowerCase()];
+    if (mapped) return mapped;
+    if (ent.startsWith('&#x') || ent.startsWith('&#X')) {
+      const code = parseInt(ent.slice(3, -1), 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : ent;
+    }
+    if (ent.startsWith('&#')) {
+      const code = parseInt(ent.slice(2, -1), 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : ent;
+    }
+    return ent;
+  });
+}
+
+/**
+ * Diffs `beforeHtml` vs `afterHtml` after a direct CLI HTML edit to extract a pinpoint DOM locator
+ * (`noteId`, `elementId`, visible `TextQuoteAnchor`, `sectionHeading`, and `approxLine`) for 1-click jump!
+ */
+export function extractHtmlDiffLocator(
+  beforeHtml: string,
+  afterHtml: string
+): HtmlModifiedLocator {
+  const minLen = Math.min(beforeHtml.length, afterHtml.length);
+  let prefixLen = 0;
+  while (prefixLen < minLen && beforeHtml.charCodeAt(prefixLen) === afterHtml.charCodeAt(prefixLen)) {
+    prefixLen++;
+  }
+
+  let suffixLen = 0;
+  const maxSuffix = minLen - prefixLen;
+  while (
+    suffixLen < maxSuffix &&
+    beforeHtml.charCodeAt(beforeHtml.length - 1 - suffixLen) ===
+      afterHtml.charCodeAt(afterHtml.length - 1 - suffixLen)
+  ) {
+    suffixLen++;
+  }
+
+  let approxLine = 1;
+  for (let i = 0; i < prefixLen; i++) {
+    if (beforeHtml.charCodeAt(i) === 10) approxLine++;
+  }
+
+  const rawEnd = Math.max(prefixLen, afterHtml.length - suffixLen);
+  // Expand window slightly outward to nearest complete `<...>` tag boundaries
+  let winStart = Math.max(0, prefixLen - 260);
+  const prevLt = afterHtml.lastIndexOf('<', prefixLen);
+  if (prevLt >= 0 && prefixLen - prevLt < 900) {
+    winStart = Math.min(winStart, prevLt);
+  }
+  let winEnd = Math.min(afterHtml.length, rawEnd + 320);
+  const nextGt = afterHtml.indexOf('>', rawEnd);
+  if (nextGt >= 0 && nextGt - rawEnd < 900) {
+    winEnd = Math.max(winEnd, nextGt + 1);
+  }
+
+  const diffWindow = afterHtml.slice(winStart, winEnd);
+
+  // 1. Check newly added or modified sticky-note ID (`data-note="..."` or `id="note-..."`)
+  const beforeNoteIds = new Set<string>();
+  for (const m of beforeHtml.matchAll(/\bdata-note=["']([^"']+)["']/gi)) {
+    beforeNoteIds.add(m[1]);
+  }
+  for (const m of beforeHtml.matchAll(/(?<![a-zA-Z0-9_-])id=["'](note-[^"']+)["']/gi)) {
+    beforeNoteIds.add(m[1]);
+  }
+
+  const candidateNoteIds: string[] = [];
+  for (const m of diffWindow.matchAll(/\bdata-note=["']([^"']+)["']/gi)) {
+    if (m[1]) candidateNoteIds.push(m[1]);
+  }
+  for (const m of diffWindow.matchAll(/(?<![a-zA-Z0-9_-])id=["'](note-[^"']+)["']/gi)) {
+    if (m[1]) candidateNoteIds.push(m[1]);
+  }
+  const noteId =
+    candidateNoteIds.find((id) => !beforeNoteIds.has(id)) || candidateNoteIds[0] || undefined;
+
+  // 2. Check newly added or modified visual DOM element `id="..."` (negative lookbehind avoids matching `data-session-id="..."`!)
+  const beforeIds = new Set<string>();
+  for (const m of beforeHtml.matchAll(/(?<![a-zA-Z0-9_-])id=["']([^"']+)["']/gi)) {
+    beforeIds.add(m[1]);
+  }
+
+  const visualIdsInDiff: string[] = [];
+  for (const m of diffWindow.matchAll(/<([a-zA-Z][a-zA-Z0-9-]*)\b[^>]*?(?<![a-zA-Z0-9_-])id=["']([^"']+)["'][^>]*>/g)) {
+    const tag = m[1].toLowerCase();
+    const id = m[2];
+    if (!id || NON_VISUAL_ID_TAGS.has(tag) || IGNORED_RUNTIME_IDS.has(id)) continue;
+    visualIdsInDiff.push(id);
+  }
+  const elementId =
+    visualIdsInDiff.find((id) => !beforeIds.has(id) && id !== noteId) || undefined;
+
+  // 3. Extract visible text quote anchor from the changed block (works even for ID-less tables, paragraphs, & <svg><text>!)
+  const visibleChanged = extractVisibleTextFromHtmlFragment(diffWindow);
+  let anchor: TextQuoteAnchor | undefined;
+  if (visibleChanged.length >= 3) {
+    const exact = visibleChanged.slice(0, 88).trim();
+    const preSlice = afterHtml.slice(Math.max(0, winStart - 900), winStart);
+    const postSlice = afterHtml.slice(winEnd, Math.min(afterHtml.length, winEnd + 900));
+    const prefix = extractVisibleTextFromHtmlFragment(preSlice).slice(-36);
+    const suffix = extractVisibleTextFromHtmlFragment(postSlice).slice(0, 36);
+    anchor = { exact, prefix, suffix };
+  }
+
+  // 4. Find nearest preceding section heading (`h1..h4`)
+  let sectionHeading: string | undefined;
+  const lookback = afterHtml.slice(Math.max(0, prefixLen - 20_000), Math.min(afterHtml.length, prefixLen + 500));
+  const headings = Array.from(lookback.matchAll(/<h[1-4]\b[^>]*>([\s\S]*?)<\/h[1-4]\s*>/gi));
+  if (headings.length > 0) {
+    const lastHeadingHtml = headings[headings.length - 1][1];
+    const cleanH = decodeHtmlEntitiesSimple(lastHeadingHtml.replace(/<[^>]+>/g, ' '))
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleanH) sectionHeading = cleanH;
+  }
+
+  return {
+    noteId,
+    elementId,
+    anchor,
+    sectionHeading,
+    approxLine
+  };
 }
