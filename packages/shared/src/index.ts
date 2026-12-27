@@ -1,4 +1,4 @@
-export const BRIDGE_VERSION = '0.6.2';
+export const BRIDGE_VERSION = '0.7.0';
 
 export type GlobalProxyMode = 'url' | 'shell';
 
@@ -212,6 +212,54 @@ export interface ChatTurnRequest {
   };
 }
 
+export interface ContextUsageSnapshot {
+  /** Active prompt + output tokens currently occupying the context window on the latest step */
+  contextTokens: number;
+  /** Uncached input tokens on the latest step */
+  inputTokens: number;
+  /** Cached prefix tokens read on the latest step */
+  cacheReadTokens: number;
+  /** Output tokens generated on the latest step */
+  outputTokens: number;
+  /** Thinking tokens on the latest step */
+  thinkingTokens?: number;
+  /** Model's maximum context window size (e.g. 1_000_000 for Gemini, 200_000 for Claude, 272_000 for Codex) */
+  contextWindowLimit: number;
+  /** 0..100 percentage of context window used */
+  usagePercent: number;
+  /** Model identifier used to infer contextWindowLimit */
+  modelId?: string;
+  /** True when this snapshot reflects a newly completed `/compact` checkpoint */
+  compacted?: boolean;
+  /** Previous context token count right before `/compact` ran */
+  preCompactTokens?: number;
+}
+
+export function inferContextWindowLimit(agentId?: string, modelId?: string): number {
+  const m = (modelId || '').toLowerCase();
+  const a = (agentId || '').toLowerCase();
+  if (m.includes('1m')) return 1_000_000;
+  if (m.includes('claude') || m.includes('sonnet') || m.includes('opus') || m.includes('haiku')) {
+    return 200_000;
+  }
+  if (
+    m.includes('gemini') ||
+    m.includes('neon') ||
+    m.includes('carbon') ||
+    m.includes('helium') ||
+    m.includes('hydrogen') ||
+    m.includes('argon')
+  ) {
+    return 1_000_000;
+  }
+  if (m.includes('gpt-5') || m.includes('codex') || m.startsWith('o3') || m.startsWith('o4')) {
+    return 272_000;
+  }
+  if (a === 'agy' || a === 'gemini') return 1_000_000;
+  if (a === 'codex') return 272_000;
+  return 200_000;
+}
+
 export type ChatStreamEvent =
   | {
       type: 'meta';
@@ -225,6 +273,7 @@ export type ChatStreamEvent =
       resolvedEffort?: string;
     }
   | { type: 'session'; sessionId: string }
+  | { type: 'usage'; usage: ContextUsageSnapshot }
   | { type: 'heartbeat'; elapsedSec: number }
   | { type: 'status'; label: string }
   | { type: 'thought'; delta: string; stepIndex?: number }

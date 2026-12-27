@@ -7,9 +7,11 @@ import readline from 'node:readline';
 import {
   BUILTIN_TEMPLATES,
   HTML_DIR_WORKSPACE_ALIAS,
+  inferContextWindowLimit,
   type AgentProfile,
   type ChatStreamEvent,
   type ChatTurnRequest,
+  type ContextUsageSnapshot,
   type DistilledNoteDraft,
   type DistillNoteRequest,
   type PinAgentConfig
@@ -179,8 +181,16 @@ export function composeContextualPrompt(
 ): string {
   const ctx = req.htmlContext;
   const imagePaths = opts.imagePaths || [];
+  const rawTrimmedPrompt = req.prompt.trim();
+
+  // Pass native CLI slash commands (e.g. `/compact`, `/compact <focus>`, `/clear`) verbatim at index 0
+  // without wrapping them in HTML context headers, so `agy` and `claude` expand them natively!
+  if (/^\/[a-zA-Z][\w-]*(?:\s+[\s\S]*)?$/.test(rawTrimmedPrompt)) {
+    return rawTrimmedPrompt;
+  }
+
   const userQuestion =
-    req.prompt.trim() ||
+    rawTrimmedPrompt ||
     (imagePaths.length > 0 ? '请仔细查看我附带的截图并结合上下文进行解析说明。' : '');
 
   const conciseRule =
@@ -215,18 +225,21 @@ export function composeContextualPrompt(
       : '';
 
   if (!ctx || (!ctx.selectedText && !ctx.surroundingText)) {
-    const simpleParts: string[] = [];
+    const simpleParts: string[] = [userQuestion];
     if (imageSection) simpleParts.push(imageSection);
     if (!opts.isFollowupTurnInSameProcess && roGuard) {
       simpleParts.push(roGuard);
     } else if (followupRoHint) {
       simpleParts.push(followupRoHint);
     }
-    simpleParts.push(userQuestion);
     return simpleParts.filter(Boolean).join('\n\n');
   }
 
+  // Place `userQuestion` on Line 1 so terminal CLI session lists (`agy conversations list`, `claude --resume`)
+  // display the actual user question as the conversation title instead of `【阅读上下文...】`!
   const parts: string[] = [];
+  parts.push(userQuestion);
+  parts.push('\n---');
   parts.push(
     opts.isFollowupTurnInSameProcess
       ? '【新选中的 HTML 页面片段】'
@@ -246,7 +259,6 @@ export function composeContextualPrompt(
   } else if (followupRoHint) {
     parts.push(`\n${followupRoHint}`);
   }
-  parts.push(`\n问题：${userQuestion}`);
   return parts.join('\n');
 }
 
@@ -291,12 +303,15 @@ export function buildPersistentCliInvocation(
     const args: string[] = [
       '--no-server',
       '--input-format=stream-json',
-      '--output-format=stream-json',
-      '--disable-slash-commands'
+      '--output-format=stream-json'
     ];
     if (lowEffortFastMode) {
-      // Gemini Helium (Low) is available on 100% of Antigravity plans and distills JSON 5x faster without burning frontier quota
-      args.push('--model=gemini-helium-low', `--settings=${AGY_READONLY_SESSION_SETTINGS}`);
+      // Internal JSON distiller disables slash commands & skills for 5x faster pure JSON output
+      args.push(
+        '--disable-slash-commands',
+        '--model=gemini-helium-low',
+        `--settings=${AGY_READONLY_SESSION_SETTINGS}`
+      );
     } else {
       if (readOnly) {
         args.push(`--settings=${AGY_READONLY_SESSION_SETTINGS}`);
@@ -375,9 +390,9 @@ export function buildCliInvocation(
     };
   }
 
-  // 1. Antigravity CLI (`agy`) one-shot mode (used for standalone distill/verify when no dialogId)
+  // 1. Antigravity CLI (`agy`) one-shot mode (slash commands like `/compact` enabled!)
   if (cmdBase === 'agy' || id === 'agy') {
-    const args: string[] = ['--no-server', '--output-format=stream-json', '--disable-slash-commands'];
+    const args: string[] = ['--no-server', '--output-format=stream-json'];
     if (!readOnly) args.push('--dangerously-skip-permissions');
     if (effectiveModel) args.push(`--model=${effectiveModel}`);
     for (const dir of workspacePaths) {
@@ -464,10 +479,56 @@ export interface StreamParserState {
   emittedIncrementalDelta: boolean;
   fullText: string;
   sessionId?: string;
+  agentId?: string;
+  modelId?: string;
+  isSlashCompact?: boolean;
+  latestUsage?: ContextUsageSnapshot;
+  compactedCheckpoint?: {
+    preTokens?: number;
+    postTokens: number;
+    durationSec?: number;
+  };
   turnDone?: boolean;
   turnStartStepIndex?: number;
   emittedThoughtStepIndices?: Set<number>;
   emittedNarrationStepIndices?: Set<number>;
+}
+
+function formatTokenCountK(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+function buildContextUsageSnapshot(opts: {
+  agentId?: string;
+  modelId?: string;
+  inputTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+  thinkingTokens?: number;
+  explicitWindowLimit?: number;
+  compacted?: boolean;
+  preCompactTokens?: number;
+}): ContextUsageSnapshot {
+  const contextTokens = Math.max(0, opts.inputTokens + opts.cacheReadTokens + opts.outputTokens);
+  const limit = opts.explicitWindowLimit || inferContextWindowLimit(opts.agentId, opts.modelId);
+  const usagePercent = Math.min(
+    100,
+    Math.max(0, Number(((contextTokens / Math.max(1, limit)) * 100).toFixed(1)))
+  );
+  return {
+    contextTokens,
+    inputTokens: opts.inputTokens,
+    cacheReadTokens: opts.cacheReadTokens,
+    outputTokens: opts.outputTokens,
+    thinkingTokens: opts.thinkingTokens,
+    contextWindowLimit: limit,
+    usagePercent,
+    modelId: opts.modelId,
+    compacted: opts.compacted,
+    preCompactTokens: opts.preCompactTokens
+  };
 }
 
 export async function emitNewAgyTranscriptUpdates(
@@ -615,6 +676,9 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
   // 0. Antigravity CLI (`agy --output-format=stream-json`) native events (`init` | `step_update` | `result`)
   if (typeof obj.event === 'string') {
     if (obj.event === 'init') {
+      if (typeof obj.init?.model === 'string' && obj.init.model) {
+        state.modelId = obj.init.model;
+      }
       events.push({ type: 'status', label: 'CLI 会话已就绪，开始处理提问...' });
       return events;
     }
@@ -627,7 +691,53 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
         if (typeof su.step_index === 'number') {
           state.turnStartStepIndex = su.step_index;
         }
-        events.push({ type: 'status', label: '已接收上下文，模型正在思考...' });
+        events.push({
+          type: 'status',
+          label: state.isSlashCompact
+            ? '正在压缩历史上下文并生成摘要检查点 (/compact)...'
+            : '已接收上下文，模型正在思考...'
+        });
+      }
+
+      // Native `/compact` checkpoint step (`step_type === "checkpoint"`)
+      if (stepType === 'checkpoint') {
+        if (su.state === 'ACTIVE') {
+          events.push({
+            type: 'status',
+            label: '正在浓缩历史长对话并生成压缩检查点 (/compact)...'
+          });
+        } else if (su.state === 'DONE') {
+          const rawIn = Number(su.usage?.input_tokens || 0);
+          const rawCache = Number(su.usage?.cache_read_tokens || 0);
+          const summaryOut = Number(su.usage?.output_tokens || 400);
+          const preTokens =
+            rawIn + rawCache > 0
+              ? rawIn + rawCache
+              : state.latestUsage?.contextTokens || undefined;
+          // Post-compaction active window is base system instructions (~12.5K) + newly minted summary
+          const estimatedPost = Math.max(
+            1_500,
+            Math.min(preTokens || 15_000, 12_500 + summaryOut * 2)
+          );
+          const snap = buildContextUsageSnapshot({
+            agentId: state.agentId || 'agy',
+            modelId: state.modelId,
+            inputTokens: estimatedPost,
+            cacheReadTokens: 0,
+            outputTokens: summaryOut,
+            thinkingTokens: Number(su.usage?.thinking_tokens || 0) || undefined,
+            compacted: true,
+            preCompactTokens: preTokens
+          });
+          state.latestUsage = snap;
+          state.compactedCheckpoint = {
+            preTokens,
+            postTokens: snap.contextTokens,
+            durationSec: typeof su.duration_seconds === 'number' ? su.duration_seconds : undefined
+          };
+          events.push({ type: 'usage', usage: snap });
+        }
+        return events;
       }
 
       const thinkDelta = su.thinking_delta ?? su.thinkingDelta ?? su.thinking;
@@ -644,15 +754,29 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
         state.emittedIncrementalDelta = true;
         state.fullText += textDelta;
         events.push({ type: 'delta', text: textDelta });
-      } else if (
-        stepType === 'agent_response' &&
-        su.state === 'DONE' &&
-        su.usage?.thinking_tokens
-      ) {
-        events.push({
-          type: 'status',
-          label: `推理步完成 (${Number(su.duration_seconds || 0).toFixed(1)}s · 思考 ${su.usage.thinking_tokens} tokens)`
-        });
+      }
+
+      if (stepType === 'agent_response' && su.state === 'DONE') {
+        if (su.usage?.thinking_tokens) {
+          events.push({
+            type: 'status',
+            label: `推理步完成 (${Number(su.duration_seconds || 0).toFixed(1)}s · 思考 ${su.usage.thinking_tokens} tokens)`
+          });
+        }
+        if (su.usage && typeof su.usage === 'object') {
+          const snap = buildContextUsageSnapshot({
+            agentId: state.agentId || 'agy',
+            modelId: state.modelId,
+            inputTokens: Number(su.usage.input_tokens || 0),
+            cacheReadTokens: Number(su.usage.cache_read_tokens || 0),
+            outputTokens: Number(su.usage.output_tokens || 0),
+            thinkingTokens: Number(su.usage.thinking_tokens || 0) || undefined
+          });
+          if (snap.contextTokens > 0) {
+            state.latestUsage = snap;
+            events.push({ type: 'usage', usage: snap });
+          }
+        }
       }
 
       // Explicit error step handling (`step_type === "error_message"` must NOT be misclassified as a tool call!)
@@ -733,6 +857,17 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
           state.fullText += prefix + r.response;
           events.push({ type: 'delta', text: prefix + r.response });
         }
+      }
+      if ((state.compactedCheckpoint || state.isSlashCompact) && !state.fullText.trim()) {
+        const cp = state.compactedCheckpoint;
+        const ratioDesc =
+          cp?.preTokens && cp.preTokens > 0
+            ? `（活跃上下文已从 **${formatTokenCountK(cp.preTokens)}** 压缩释放至约 **${formatTokenCountK(cp.postTokens)} tokens**）`
+            : '';
+        const durDesc = cp?.durationSec ? ` · 耗时 ${cp.durationSec.toFixed(1)}s` : '';
+        const msg = `⚡ **已完成上下文压缩（\`/compact\`）**${ratioDesc}${durDesc}：历史长对话已浓缩为结构化摘要检查点，关键上下文完整保留，后续追问响应速度已恢复最佳状态。`;
+        state.fullText = msg;
+        events.push({ type: 'delta', text: msg });
       }
       if (Array.isArray(r.denied_actions) && r.denied_actions.length > 0 && !state.fullText) {
         const names = r.denied_actions
@@ -825,8 +960,46 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
     }
   }
 
-  // 5. Complete assistant message block (Claude Code)
+  // 5. Complete assistant message block & `/compact` boundary (Claude Code)
+  if (obj.type === 'system' && obj.subtype === 'compact_boundary') {
+    const preTokens = Number(obj.compact_metadata?.pre_tokens || state.latestUsage?.contextTokens || 0) || undefined;
+    const postTokens = Math.min(preTokens || 12_000, 12_000);
+    const snap = buildContextUsageSnapshot({
+      agentId: state.agentId || 'claude',
+      modelId: state.modelId,
+      inputTokens: postTokens,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      compacted: true,
+      preCompactTokens: preTokens
+    });
+    state.latestUsage = snap;
+    state.compactedCheckpoint = { preTokens, postTokens };
+    events.push({ type: 'usage', usage: snap });
+    return events;
+  }
+
   if (obj.type === 'assistant' && Array.isArray(obj.message?.content)) {
+    if (typeof obj.message?.model === 'string' && obj.message.model) {
+      state.modelId = obj.message.model;
+    }
+    if (obj.message?.usage && typeof obj.message.usage === 'object') {
+      const u = obj.message.usage;
+      const inTok = Number(u.input_tokens || 0) + Number(u.cache_creation_input_tokens || 0);
+      const cacheTok = Number(u.cache_read_input_tokens || 0);
+      const outTok = Number(u.output_tokens || 0);
+      if (inTok + cacheTok + outTok > 0) {
+        const snap = buildContextUsageSnapshot({
+          agentId: state.agentId || 'claude',
+          modelId: state.modelId,
+          inputTokens: inTok,
+          cacheReadTokens: cacheTok,
+          outputTokens: outTok
+        });
+        state.latestUsage = snap;
+        events.push({ type: 'usage', usage: snap });
+      }
+    }
     for (const block of obj.message.content) {
       if (block.type === 'tool_use') {
         events.push({
@@ -853,9 +1026,18 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
       return events;
     }
     const resultText = typeof obj.result === 'string' ? obj.result : obj.response;
-    if (typeof resultText === 'string' && !state.fullText) {
+    if (typeof resultText === 'string' && resultText.trim() && !state.fullText) {
       state.fullText = resultText;
       events.push({ type: 'delta', text: resultText });
+    } else if ((state.compactedCheckpoint || state.isSlashCompact) && !state.fullText.trim()) {
+      const cp = state.compactedCheckpoint;
+      const ratioDesc =
+        cp?.preTokens && cp.preTokens > 0
+          ? `（活跃上下文已从 **${formatTokenCountK(cp.preTokens)}** 压缩至约 **${formatTokenCountK(cp.postTokens)} tokens**）`
+          : '';
+      const msg = `⚡ **已完成上下文压缩（\`/compact\`）**${ratioDesc}：历史对话已浓缩为摘要检查点，后续追问可轻装继续。`;
+      state.fullText = msg;
+      events.push({ type: 'delta', text: msg });
     }
   }
 
@@ -882,6 +1064,7 @@ interface PersistentCliSession {
   proxyExec: ResolvedProxyExecution;
   commandPreview: string;
   sessionId?: string;
+  latestUsage?: ContextUsageSnapshot;
   turnCount: number;
   lastSelectedQuote?: string;
   sawShellSentinel: boolean;
@@ -938,6 +1121,7 @@ export function getActivePersistentSessionsInfo(): {
   agentId: string;
   pid?: number;
   sessionId?: string;
+  latestUsage?: ContextUsageSnapshot;
   turnCount: number;
 }[] {
   return Array.from(persistentSessions.values()).map((s) => ({
@@ -1056,6 +1240,9 @@ function spawnPersistentSession(
         }
 
         for (const ev of parsed) {
+          if (ev.type === 'usage') {
+            sess.latestUsage = ev.usage;
+          }
           active.onEvent(ev);
         }
 
@@ -1286,6 +1473,10 @@ async function runPersistentTurn(
       emittedIncrementalDelta: false,
       fullText: '',
       sessionId: activeSess.sessionId,
+      agentId: agent.id,
+      modelId: resolvedModelEffort.modelArg || agent.model,
+      isSlashCompact: /^\/compact\b/i.test(req.prompt.trim()),
+      latestUsage: activeSess.latestUsage,
       turnDone: false
     };
 
@@ -1574,7 +1765,10 @@ export async function runAgentChatStream(
     const state: StreamParserState = {
       emittedIncrementalDelta: false,
       fullText: '',
-      sessionId: effectiveOneShotSessionId
+      sessionId: effectiveOneShotSessionId,
+      agentId: agent.id,
+      modelId: resolvedModelEffort.modelArg || agent.model,
+      isSlashCompact: /^\/compact\b/i.test(req.prompt.trim())
     };
     let stderrBuf = '';
 

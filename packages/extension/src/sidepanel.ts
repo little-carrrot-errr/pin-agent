@@ -1,5 +1,6 @@
 import {
   HTML_DIR_WORKSPACE_ALIAS,
+  inferContextWindowLimit,
   type AgentProxyMode,
   type ChatImageAttachment,
   type ChatStreamEvent,
@@ -9,6 +10,7 @@ import {
   type CliModelFamilyOption,
   type CliSessionHistoryTurn,
   type CliSessionSummary,
+  type ContextUsageSnapshot,
   type DistilledNoteDraft,
   type HtmlModifiedLocator,
   type NoteTheme,
@@ -97,6 +99,7 @@ interface ConversationThread {
   dialogId: string;
   agentId: string;
   sessionId?: string;
+  contextUsage?: ContextUsageSnapshot;
   title: string;
   workspaceAlias: string;
   editingNoteId?: string;
@@ -180,6 +183,9 @@ const lblProxy = document.getElementById('lblProxy') as HTMLSpanElement;
 const trigRepo = document.getElementById('trigRepo') as HTMLButtonElement;
 const lblRepo = document.getElementById('lblRepo') as HTMLSpanElement;
 const trigLock = document.getElementById('trigLock') as HTMLButtonElement;
+const trigContext = document.getElementById('trigContext') as HTMLButtonElement;
+const lblContext = document.getElementById('lblContext') as HTMLSpanElement;
+const ctxRingFill = document.getElementById('ctxRingFill') as unknown as SVGCircleElement;
 const btnCropShot = document.getElementById('btnCropShot') as HTMLButtonElement;
 const btnUploadImg = document.getElementById('btnUploadImg') as HTMLButtonElement;
 const btnSend = document.getElementById('btnSend') as HTMLButtonElement;
@@ -444,6 +450,9 @@ function switchActiveThread(threadId: string, switchToChatView = true): void {
   if (target.workspaceAlias !== undefined && target.workspaceAlias !== '') {
     selectedRepoAlias = target.workspaceAlias;
   }
+  if (target.sessionId && !target.contextUsage && bridgeOnline) {
+    void hydrateThreadContextUsageIfMissing(target);
+  }
 
   connText.textContent = target.streaming
     ? '流式输出中...'
@@ -702,6 +711,30 @@ async function init(): Promise<void> {
   // Re-attach ALL threads that were streaming in the background while Side Panel was collapsed!
   if (bridgeOnline) {
     void reattachAllActiveBridgeStreams();
+    const cur = getActiveThread();
+    if (cur.sessionId && !cur.contextUsage) {
+      void hydrateThreadContextUsageIfMissing(cur);
+    }
+  }
+}
+
+async function hydrateThreadContextUsageIfMissing(thread: ConversationThread): Promise<void> {
+  if (!thread.sessionId || thread.contextUsage) return;
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: 'bridge:getSessionMessages',
+      agentId: thread.agentId,
+      sessionId: thread.sessionId
+    });
+    if (res?.ok && res.latestUsage) {
+      thread.contextUsage = res.latestUsage as ContextUsageSnapshot;
+      if (activeThreadId === thread.threadId) {
+        syncPillLabels();
+      }
+      schedulePersistDialogState(false);
+    }
+  } catch {
+    // ignore
   }
 }
 
@@ -863,6 +896,9 @@ async function openOrSwitchToCliSession(summary: CliSessionSummary): Promise<voi
       agentId: summary.agentId,
       sessionId: summary.sessionId
     });
+    if (res?.latestUsage) {
+      newThr.contextUsage = res.latestUsage as ContextUsageSnapshot;
+    }
     const historyTurns = Array.isArray(res?.turns)
       ? (res.turns as CliSessionHistoryTurn[])
       : [];
@@ -1322,6 +1358,11 @@ async function buildDiagnosticReportText(): Promise<string> {
   lines.push(`  Open Threads      : ${threadsById.size} (streaming=${countStreamingThreads()})`);
   lines.push(`  Active Dialog ID  : ${cur.dialogId}`);
   lines.push(`  CLI Session ID    : ${cur.sessionId || 'none'}`);
+  if (cur.contextUsage) {
+    lines.push(
+      `  Context Window    : ${cur.contextUsage.contextTokens} / ${cur.contextUsage.contextWindowLimit} tokens (${cur.contextUsage.usagePercent}%, cacheRead=${cur.contextUsage.cacheReadTokens})`
+    );
+  }
   lines.push(`  Selected Agent    : ${selectedAgentId}`);
   lines.push(`  Model Override    : ${selectedModelOverride}`);
   lines.push(`  Effort Override   : ${selectedEffortOverride}`);
@@ -1551,6 +1592,60 @@ function syncPillLabels(): void {
   trigLock.innerHTML = readOnlyMode
     ? `${LOCK_CLOSED_SVG}<span id="lblLock">只读问答</span>`
     : `${EDIT_HTML_SVG}<span id="lblLock">可改 HTML</span>`;
+
+  syncContextUsagePill(cur);
+}
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) {
+    const m = n / 1_000_000;
+    return `${Number.isInteger(m) ? m.toFixed(0) : m.toFixed(1)}M`;
+  }
+  if (n >= 1_000) {
+    const k = n / 1_000;
+    return `${k >= 100 ? Math.round(k) : Number(k.toFixed(1))}K`;
+  }
+  return String(n);
+}
+
+function syncContextUsagePill(thread: ConversationThread): void {
+  const circumference = 45.24; // 2 * Math.PI * 7.2
+  const u = thread.contextUsage;
+  trigContext.classList.remove('ctx-ok', 'ctx-warn', 'ctx-crit');
+
+  if (!u || u.contextTokens <= 0) {
+    const estLimit = inferContextWindowLimit(
+      thread.agentId || selectedAgentId,
+      selectedModelOverride !== 'default' ? selectedModelOverride : undefined
+    );
+    lblContext.textContent = thread.sessionId ? '上下文' : '0%';
+    ctxRingFill?.setAttribute('stroke-dashoffset', String(circumference));
+    trigContext.classList.add('ctx-ok');
+    trigContext.title = `当前会话上下文占用（窗口上限 ${formatCompactTokens(estLimit)} tokens）· 点击查看或执行 /compact 压缩`;
+    return;
+  }
+
+  const pct = Math.min(100, Math.max(0, u.usagePercent));
+  // Show at least a 4% visible arc once tokens > 0 so the ring feels alive
+  const visualPct = pct > 0 ? Math.max(4, pct) : 0;
+  const offset = circumference * (1 - visualPct / 100);
+  ctxRingFill?.setAttribute('stroke-dashoffset', offset.toFixed(2));
+
+  const pctDisplay = pct >= 10 ? `${Math.round(pct)}%` : `${pct.toFixed(1)}%`;
+  lblContext.textContent = `${formatCompactTokens(u.contextTokens)} · ${pctDisplay}`;
+
+  const isCrit = pct >= 78 || u.contextTokens >= 320_000;
+  const isWarn = !isCrit && (pct >= 45 || u.contextTokens >= 145_000);
+  trigContext.classList.add(isCrit ? 'ctx-crit' : isWarn ? 'ctx-warn' : 'ctx-ok');
+
+  const cacheHitPct =
+    u.inputTokens + u.cacheReadTokens > 0
+      ? Math.round((u.cacheReadTokens / (u.inputTokens + u.cacheReadTokens)) * 100)
+      : 0;
+  trigContext.title =
+    `上下文占用: ${u.contextTokens.toLocaleString()} / ${u.contextWindowLimit.toLocaleString()} tokens (${pct.toFixed(1)}%)\n` +
+    `前缀缓存命中: ${cacheHitPct}% (${formatCompactTokens(u.cacheReadTokens)} 缓存 · ${formatCompactTokens(u.inputTokens)} 新增)\n` +
+    `点击查看详情或一键执行 /compact 压缩上下文`;
 }
 
 // --- Custom Popover Menus ---
@@ -1603,10 +1698,125 @@ document.addEventListener('click', (e) => {
     !trigModel.contains(t) &&
     !trigEffort.contains(t) &&
     !trigProxy.contains(t) &&
-    !trigRepo.contains(t)
+    !trigRepo.contains(t) &&
+    !trigContext.contains(t)
   ) {
     closeMenu();
   }
+});
+
+async function triggerSlashCompact(customFocus?: string): Promise<void> {
+  closeMenu();
+  const cur = getActiveThread();
+  if (cur.streaming) return;
+  if (!cur.sessionId && cur.turns.length === 0) {
+    alert('当前还是空白新对话，无需压缩上下文。');
+    return;
+  }
+  promptInput.value = customFocus ? `/compact ${customFocus.trim()}` : '/compact';
+  await sendTurn();
+}
+
+trigContext.addEventListener('click', () => {
+  openMenu(
+    trigContext,
+    (menu) => {
+      const cur = getActiveThread();
+      const u = cur.contextUsage;
+      const estLimit =
+        u?.contextWindowLimit ||
+        inferContextWindowLimit(
+          cur.agentId || selectedAgentId,
+          selectedModelOverride !== 'default' ? selectedModelOverride : undefined
+        );
+      const used = u?.contextTokens || 0;
+      const pct = u ? Math.min(100, Math.max(0, u.usagePercent)) : 0;
+      const isCrit = pct >= 78 || used >= 320_000;
+      const isWarn = !isCrit && (pct >= 45 || used >= 145_000);
+      const barCls = isCrit ? 'crit' : isWarn ? 'warn' : '';
+
+      const lbl = document.createElement('div');
+      lbl.className = 'menu-label';
+      lbl.innerHTML = `<span>上下文窗口监控</span><span>${escapeHtml(cur.agentId)}</span>`;
+      menu.appendChild(lbl);
+
+      const box = document.createElement('div');
+      box.className = 'ctx-meter-box';
+
+      const cacheHitPct =
+        u && u.inputTokens + u.cacheReadTokens > 0
+          ? Math.round((u.cacheReadTokens / (u.inputTokens + u.cacheReadTokens)) * 100)
+          : 0;
+
+      const subDetail = u
+        ? u.compacted
+          ? `⚡ 刚完成 /compact 检查点压缩${u.preCompactTokens ? `（原 ${formatCompactTokens(u.preCompactTokens)} → 现 ~${formatCompactTokens(used)}）` : ''}`
+          : `前缀缓存命中 ${cacheHitPct}%（${formatCompactTokens(u.cacheReadTokens)} 缓存 · ${formatCompactTokens(u.inputTokens)} 新增 · ${formatCompactTokens(u.outputTokens)} 输出）`
+        : cur.sessionId
+          ? '发送下一轮提问后将自动同步精确 Token 计数'
+          : '尚未开始对话（发送首轮提问后实时统计）';
+
+      const highCtxTip =
+        used >= 140_000
+          ? `<div class="ctx-meter-tip">💡 当前上下文已达 <strong>${formatCompactTokens(used)}</strong>：冷缓存重启或切换模式时首字预填充较慢（约 15~25s），建议点击下方按钮执行 <code>/compact</code> 浓缩释放。</div>`
+          : '';
+
+      box.innerHTML = `
+        <div class="ctx-meter-row">
+          <span class="ctx-meter-val">${used.toLocaleString()} / ${formatCompactTokens(estLimit)} tokens</span>
+          <span class="ctx-meter-pct">${pct.toFixed(1)}%</span>
+        </div>
+        <div class="ctx-bar-track">
+          <div class="ctx-bar-fill ${barCls}" style="width:${u ? Math.max(2, pct) : 0}%"></div>
+        </div>
+        <div class="ctx-meter-sub">${escapeHtml(subDetail)}</div>
+        ${highCtxTip}
+      `;
+      menu.appendChild(box);
+
+      const div = document.createElement('div');
+      div.className = 'menu-divider';
+      menu.appendChild(div);
+
+      const compactBtn = document.createElement('button');
+      compactBtn.type = 'button';
+      compactBtn.className = 'menu-item';
+      compactBtn.style.color = 'var(--accent)';
+      compactBtn.style.fontWeight = '600';
+      const canCompact = Boolean((cur.sessionId || cur.turns.length > 0) && !cur.streaming);
+      compactBtn.disabled = !canCompact;
+      if (!canCompact) compactBtn.style.opacity = '0.45';
+      compactBtn.innerHTML = `<span>⚡ 立即压缩上下文 (/compact)</span>`;
+      compactBtn.addEventListener('click', () => void triggerSlashCompact());
+      menu.appendChild(compactBtn);
+
+      const customCompactBtn = document.createElement('button');
+      customCompactBtn.type = 'button';
+      customCompactBtn.className = 'menu-item';
+      customCompactBtn.disabled = !canCompact;
+      if (!canCompact) customCompactBtn.style.opacity = '0.45';
+      customCompactBtn.innerHTML = `<span>✎ 指定保留重点后压缩 (/compact ...)</span>`;
+      customCompactBtn.addEventListener('click', () => {
+        closeMenu();
+        const focus = prompt('可选：输入压缩摘要时需要重点保留的上下文（留空则自动全面总结）：', '');
+        if (focus === null) return;
+        void triggerSlashCompact(focus);
+      });
+      menu.appendChild(customCompactBtn);
+
+      const freshBtn = document.createElement('button');
+      freshBtn.type = 'button';
+      freshBtn.className = 'menu-item';
+      freshBtn.style.color = 'var(--ink-2)';
+      freshBtn.innerHTML = `<span>➕ 开启全新空白对话 (保留当前会话在列表)</span>`;
+      freshBtn.addEventListener('click', () => {
+        closeMenu();
+        startFreshConversationThread();
+      });
+      menu.appendChild(freshBtn);
+    },
+    { wide: true }
+  );
 });
 
 trigAgent.addEventListener('click', () => {
@@ -2444,19 +2654,29 @@ async function sendTurn(): Promise<void> {
   }
 
   await syncActiveTab(false);
-  const turnImages = [...stagedImages];
-  const effectiveAnchor = activeAnchor || (turnImages.length > 0 ? lastInferredCropAnchor : null);
+  const isSlashCommand = /^\/[a-zA-Z][\w-]*(?:\s+[\s\S]*)?$/.test(rawPrompt);
+  const turnImages = isSlashCommand ? [] : [...stagedImages];
+  const effectiveAnchor = isSlashCommand
+    ? null
+    : activeAnchor || (turnImages.length > 0 ? lastInferredCropAnchor : null);
   const prompt = rawPrompt || '请结合附带的截图内容进行解析说明。';
 
   promptInput.value = '';
   promptInput.style.height = 'auto';
-  stagedImages = [];
+  if (!isSlashCommand) {
+    stagedImages = [];
+    // Consume `activeAnchor` once attached to this turn so subsequent follow-up turns
+    // stay lightweight and never re-inject stale 900-char quotes 5 times in a row!
+    // (`openPinSheet` automatically falls back to `recentUserAnchor` from `thread.turns`.)
+    activeAnchor = null;
+    lastInferredCropAnchor = null;
+  }
   renderChips();
 
   thread.agentId = selectedAgentId;
   thread.workspaceAlias = selectedRepoAlias;
   thread.updatedAt = Date.now();
-  if (!thread.title || thread.title === '新对话') {
+  if ((!thread.title || thread.title === '新对话') && !isSlashCommand) {
     thread.title = (rawPrompt || effectiveAnchor?.exact || '截图问答').replace(/\s+/g, ' ').slice(0, 48);
   }
 
@@ -2464,12 +2684,13 @@ async function sendTurn(): Promise<void> {
     id: newUid('turn'),
     role: 'user',
     text: rawPrompt,
-    attachedExcerpt:
-      effectiveAnchor?.exact || (thread.editingNoteId ? thread.followupTitle : undefined),
+    attachedExcerpt: isSlashCommand
+      ? undefined
+      : effectiveAnchor?.exact || (thread.editingNoteId ? thread.followupTitle : undefined),
     attachedAnchor: effectiveAnchor ? { ...effectiveAnchor } : undefined,
-    attachedNoteId: thread.editingNoteId,
-    attachedSectionHeading: targetSectionHeading || undefined,
-    attachedFileUrl: targetFileUrl || undefined,
+    attachedNoteId: isSlashCommand ? undefined : thread.editingNoteId,
+    attachedSectionHeading: isSlashCommand ? undefined : targetSectionHeading || undefined,
+    attachedFileUrl: isSlashCommand ? undefined : targetFileUrl || undefined,
     attachedImages: turnImages,
     thoughts: '',
     steps: []
@@ -2484,7 +2705,7 @@ async function sendTurn(): Promise<void> {
     thoughts: '',
     steps: [],
     segments: [],
-    waitingHint: '思考中',
+    waitingHint: /^\/compact\b/i.test(rawPrompt) ? '正在压缩上下文 (/compact)' : '思考中',
     elapsedSec: 0,
     streaming: true
   };
@@ -2523,14 +2744,16 @@ async function sendTurn(): Promise<void> {
     readOnly: readOnlyMode,
     repoAliases: thread.workspaceAlias ? [thread.workspaceAlias] : [],
     sessionId: thread.sessionId,
-    htmlContext: {
-      filePath: targetFileUrl,
-      pageTitle: targetPageTitle,
-      selectedText: effectiveAnchor?.exact,
-      surroundingText: targetSurroundingText,
-      sectionHeading: targetSectionHeading,
-      anchor: effectiveAnchor || undefined
-    }
+    htmlContext: isSlashCommand
+      ? undefined
+      : {
+          filePath: targetFileUrl,
+          pageTitle: targetPageTitle,
+          selectedText: effectiveAnchor?.exact,
+          surroundingText: targetSurroundingText,
+          sectionHeading: targetSectionHeading,
+          anchor: effectiveAnchor || undefined
+        }
   };
   assistant.retryPayload = payload;
 
@@ -3147,6 +3370,16 @@ function createTurnEventDispatcher(
         appendLog('meta', `[${thread.dialogId}] 会话 ID: ${ev.sessionId}`);
         break;
       }
+      case 'usage': {
+        thread.contextUsage = ev.usage;
+        if (isVisible) syncPillLabels();
+        schedulePersistDialogState(false);
+        appendLog(
+          'meta',
+          `[${thread.dialogId}] CONTEXT: ${ev.usage.contextTokens.toLocaleString()} / ${ev.usage.contextWindowLimit.toLocaleString()} tokens (${ev.usage.usagePercent}%${ev.usage.compacted ? ' · COMPACTED' : ''})`
+        );
+        break;
+      }
       case 'status': {
         appendLog('meta', `[${thread.dialogId}] STATUS: ${ev.label}`);
         const durMatch = ev.label.match(/推理步完成\s*\(([\d.]+)s/);
@@ -3578,6 +3811,38 @@ async function executeStreamForThread(
       appendLog('err', assistant.error);
     } else {
       appendLog('meta', `[${thread.dialogId}] 已手动停止当前生成`);
+      // Smart Early-Abort Recovery: If user stopped immediately (e.g. hit Enter with a typo before any output arrived),
+      // clean up the empty zombie turn pair and restore the draft back into `#promptInput` for 1s editing!
+      if (!assistant.text.trim() && (!assistant.segments || assistant.segments.length === 0)) {
+        const aIdx = thread.turns.indexOf(assistant);
+        const maybeUser = aIdx > 0 && thread.turns[aIdx - 1]?.role === 'user' ? thread.turns[aIdx - 1] : null;
+        if (aIdx >= 0) {
+          thread.turns.splice(maybeUser ? aIdx - 1 : aIdx, maybeUser ? 2 : 1);
+        }
+        if (activeThreadId === thread.threadId) {
+          if (maybeUser) {
+            chatView.querySelector(`[data-turn-id="${maybeUser.id}"]`)?.remove();
+          }
+          chatView.querySelector(`[data-turn-id="${assistant.id}"]`)?.remove();
+          if (maybeUser?.text && !promptInput.value.trim()) {
+            promptInput.value = maybeUser.text;
+            promptInput.style.height = 'auto';
+            promptInput.style.height = `${Math.min(150, promptInput.scrollHeight)}px`;
+            if (maybeUser.attachedAnchor && !activeAnchor) {
+              activeAnchor = maybeUser.attachedAnchor;
+            }
+            if (maybeUser.attachedImages?.length) {
+              stagedImages = [...maybeUser.attachedImages, ...stagedImages];
+            }
+            renderChips();
+            promptInput.focus();
+            promptInput.setSelectionRange(promptInput.value.length, promptInput.value.length);
+          }
+          if (thread.turns.length === 0) {
+            renderFullTimeline(false);
+          }
+        }
+      }
     }
   } finally {
     if (!willAutoRetry) {

@@ -49,6 +49,7 @@ import {
   probeTcpPort
 } from './proxy.js';
 import {
+  inspectLatestSessionContextUsage,
   listHistoricalCliSessions,
   loadHistoricalCliSessionMessages
 } from './session-history.js';
@@ -350,13 +351,16 @@ export async function startBridgeServer(opts?: {
         return;
       }
 
-      // GET /api/sessions/messages (loads full past Q&A turns when user selects a CLI conversation to resume)
+      // GET /api/sessions/messages (loads full past Q&A turns + latest context window usage when resuming a CLI conversation)
       if (req.method === 'GET' && url.pathname === '/api/sessions/messages') {
         const config = await loadConfig();
         const agentId = url.searchParams.get('agentId') || config.defaultAgentId;
         const sessionId = url.searchParams.get('sessionId') || '';
-        const turns = await loadHistoricalCliSessionMessages(config, agentId, sessionId);
-        sendJson(res, 200, { ok: true, turns });
+        const [turns, latestUsage] = await Promise.all([
+          loadHistoricalCliSessionMessages(config, agentId, sessionId),
+          inspectLatestSessionContextUsage(config, agentId, sessionId)
+        ]);
+        sendJson(res, 200, { ok: true, turns, latestUsage });
         return;
       }
 
@@ -647,7 +651,6 @@ export async function startBridgeServer(opts?: {
               },
               ac.signal
             );
-            void prewarmDistillerSession(config, body.agentId, body.proxyOverride);
           } catch (err: any) {
             if (!emittedError) {
               broadcast({ type: 'error', message: err?.message || String(err) });
@@ -697,7 +700,6 @@ export async function startBridgeServer(opts?: {
 
         try {
           await runAgentChatStream(config, body, writeEvent, ac.signal);
-          void prewarmDistillerSession(config, body.agentId, body.proxyOverride);
         } catch (err: any) {
           if (!emittedError) {
             writeEvent({ type: 'error', message: err?.message || String(err) });

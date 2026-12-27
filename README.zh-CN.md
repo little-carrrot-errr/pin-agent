@@ -27,6 +27,7 @@
    - **一键唤起 macOS Finder 选择工作目录**：无需手动复制路径，在侧边栏「工作目录」下拉菜单或设置页点击 **`📂 唤起 Finder 选择工作目录...`**（或一键选择 **`📄 当前 HTML 文件所在目录`**），即可切换 CLI 工作目录并自动生成隐私安全别名。
    - **按工作目录 Resume 历史 CLI 对话（告别每次重开空白上下文）**：点击侧边栏顶部 **`🕘 历史会话`**，自动检索当前工作目录（及其父子关联目录）下 `agy`、`Claude Code`、`Codex` 等终端或侧边栏产生过的历史会话，支持关键词实时搜索；选中即可还原历史问答记录并无缝 `--resume` 共享原会话完整上下文！
    - **多对话列表查询与并发不断流自由切换**：顶部 **`对话列表`** 页支持按工作目录与关键词检索所有 CLI 历史对话及当前活跃会话；当会话 A 正在后台流式推理时，可随时新建或切换到会话 B 并行提问（顶部实时显示 `1 ⟳` 并发角标），切回会话 A 毫秒级无损续看完整流式输出，收起侧边栏后台同样不断流。
+   - **实时上下文窗口比例监控 & 一键 `/compact` 原生压缩**：底部环形进度胶囊实时展示当前会话活跃 Token 占用、窗口百分比（如 `178K · 18%`，超 `145K` 冷缓存变慢阈值自动预警）及前缀缓存命中率；支持在弹窗一键点击 **`⚡ 立即压缩上下文 (/compact)`** 或直接在输入框发送 `/compact`（及 `/compact 保留重点...`），4~8 秒原地浓缩长对话并继续追问。
    - **极简高信噪比回答 & `包名.类名:行号` 短路径引用**：内置回答与便签提炼规范自动剔除本机冗长绝对路径（`/Users/...`、`file:///...`），Java/Kotlin 类自动浓缩为 **`包名简写.类名:行号`**（如 `gateway.config.WebSocketConfig:142`），其他文件浓缩为短相对路径（如 `starter/pom.xml:58-76`），点击便签源码徽章依然一键模糊反解并直跳本地 IDE 对应行！
 3. **兼容任意主流终端 CLI Agent**
    - 开箱内置 **`Antigravity (agy)`**、**`Claude Code (claude / cc)`**、**`OpenCode (opencode)`**、**`Gemini CLI (gemini)`**、**`OpenAI Codex (codex)`** 适配器，并支持在设置页添加任意自定义 CLI 命令模板。
@@ -84,7 +85,7 @@ pnpm start:bridge
 ### 第二步：在 Chrome 加载插件
 
 1. 打开 Chrome 地址栏输入 `chrome://extensions`，开启右上角 **「开发者模式」**；
-2. 点击 **「加载已解压的扩展程序」**，选择本仓库下的 `packages/extension/dist` 目录（或直接前往 [GitHub Releases](https://github.com/little-carrrot-errr/pin-agent/releases) 下载最新 `pin-agent-chrome-extension-v0.6.0.zip` 解压后加载）；
+2. 点击 **「加载已解压的扩展程序」**，选择本仓库下的 `packages/extension/dist` 目录（或直接前往 [GitHub Releases](https://github.com/little-carrrot-errr/pin-agent/releases) 下载最新 `pin-agent-chrome-extension-v0.7.0.zip` 解压后加载）；
 3. 点击 PinAgent 卡片的 **「详情」**，打开 **「允许访问文件网址 (Allow access to file URLs)」** 开关（Chrome 访问本地 `file://` HTML 必需）。
 
 ### 第三步：可视化配置代理与本地代码仓库

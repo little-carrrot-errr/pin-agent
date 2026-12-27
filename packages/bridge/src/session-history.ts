@@ -5,9 +5,11 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   HTML_DIR_WORKSPACE_ALIAS,
+  inferContextWindowLimit,
   type AgentProfile,
   type CliSessionHistoryTurn,
   type CliSessionSummary,
+  type ContextUsageSnapshot,
   type PinAgentConfig,
   type TextQuoteAnchor
 } from '@pin-agent/shared';
@@ -211,6 +213,19 @@ export function extractCleanUserPromptParts(rawContent: string): {
   const quoteMatch = body.match(/- 划词片段：\n"""\n([\s\S]*?)\n"""/);
   if (quoteMatch) attachedExcerpt = quoteMatch[1].trim();
 
+  // New v0.7+ question-first layout: `<userQuestion>\n\n---\n【阅读上下文...】`
+  const sepMatch = body.match(
+    /^([\s\S]*?)\n+---\n+(?:【阅读上下文（来自本地 HTML 知识页）】|【新选中的 HTML 页面片段】)/
+  );
+  if (sepMatch && sepMatch[1].trim()) {
+    return {
+      text: sepMatch[1].trim(),
+      attachedExcerpt,
+      attachedSectionHeading
+    };
+  }
+
+  // Legacy layout: `【阅读上下文...】 ... \n问题：<userQuestion>`
   const qIdx = body.lastIndexOf('\n问题：');
   if (
     qIdx >= 0 &&
@@ -849,4 +864,138 @@ export async function loadHistoricalCliSessionMessages(
   }
 
   return pinMeta?.turns ? pinMeta.turns.slice(-40) : [];
+}
+
+/**
+ * Inspects the latest LLM step in a CLI session transcript to hydrate exact Context Window Usage %
+ * immediately when opening or resuming an existing conversation!
+ */
+export async function inspectLatestSessionContextUsage(
+  config: PinAgentConfig,
+  agentId: string,
+  sessionId: string
+): Promise<ContextUsageSnapshot | undefined> {
+  const agent = config.agents.find((a) => a.id === agentId);
+  if (!agent || !sessionId) return undefined;
+  const kind = detectCliKind(agent);
+
+  if (kind === 'agy') {
+    const transcriptPath = path.join(
+      os.homedir(),
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      sanitizeFilenameToken(sessionId),
+      '.system_generated',
+      'logs',
+      'transcript.jsonl'
+    );
+    try {
+      const raw = await fs.readFile(transcriptPath, 'utf8');
+      let latestSnap: ContextUsageSnapshot | undefined;
+      let lastModel: string | undefined = agent.model;
+
+      for (const line of raw.split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t.startsWith('{')) continue;
+        try {
+          const entry = JSON.parse(t);
+          if (typeof entry.model === 'string' && entry.model) {
+            lastModel = entry.model;
+          }
+          if (entry.type === 'PLANNER_RESPONSE') {
+            const inTok = Number(entry.input_tokens || 0);
+            const cacheTok = Number(entry.cache_read_tokens || 0);
+            const outTok = Number(entry.output_tokens || 0);
+            if (inTok + cacheTok + outTok > 0) {
+              const total = inTok + cacheTok + outTok;
+              const limit = inferContextWindowLimit('agy', lastModel);
+              latestSnap = {
+                contextTokens: total,
+                inputTokens: inTok,
+                cacheReadTokens: cacheTok,
+                outputTokens: outTok,
+                contextWindowLimit: limit,
+                usagePercent: Math.min(100, Number(((total / limit) * 100).toFixed(1))),
+                modelId: lastModel
+              };
+            }
+          } else if (entry.type === 'CHECKPOINT') {
+            const pre = Number(entry.input_tokens || 0) + Number(entry.cache_read_tokens || 0);
+            const sumOut = Number(entry.output_tokens || 400);
+            const post = Math.max(1_500, Math.min(pre || 15_000, 12_500 + sumOut * 2));
+            const limit = inferContextWindowLimit('agy', lastModel);
+            latestSnap = {
+              contextTokens: post,
+              inputTokens: post,
+              cacheReadTokens: 0,
+              outputTokens: sumOut,
+              contextWindowLimit: limit,
+              usagePercent: Math.min(100, Number(((post / limit) * 100).toFixed(1))),
+              modelId: lastModel,
+              compacted: true,
+              preCompactTokens: pre || undefined
+            };
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return latestSnap;
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (kind === 'claude') {
+    const projectsRoot = path.join(os.homedir(), '.claude', 'projects');
+    try {
+      const dirs = await fs.readdir(projectsRoot, { withFileTypes: true });
+      for (const d of dirs) {
+        if (!d.isDirectory()) continue;
+        const candidateFile = path.join(
+          projectsRoot,
+          d.name,
+          `${sanitizeFilenameToken(sessionId)}.jsonl`
+        );
+        const raw = await fs.readFile(candidateFile, 'utf8').catch(() => null);
+        if (!raw) continue;
+        let latestSnap: ContextUsageSnapshot | undefined;
+        let lastModel: string | undefined = agent.model;
+        for (const line of raw.split(/\r?\n/)) {
+          if (!line.startsWith('{')) continue;
+          try {
+            const obj = JSON.parse(line);
+            if (obj.type === 'assistant' && obj.message?.usage) {
+              if (typeof obj.message.model === 'string') lastModel = obj.message.model;
+              const u = obj.message.usage;
+              const inTok = Number(u.input_tokens || 0) + Number(u.cache_creation_input_tokens || 0);
+              const cacheTok = Number(u.cache_read_input_tokens || 0);
+              const outTok = Number(u.output_tokens || 0);
+              const total = inTok + cacheTok + outTok;
+              if (total > 0) {
+                const limit = inferContextWindowLimit('claude', lastModel);
+                latestSnap = {
+                  contextTokens: total,
+                  inputTokens: inTok,
+                  cacheReadTokens: cacheTok,
+                  outputTokens: outTok,
+                  contextWindowLimit: limit,
+                  usagePercent: Math.min(100, Number(((total / limit) * 100).toFixed(1))),
+                  modelId: lastModel
+                };
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+        if (latestSnap) return latestSnap;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+
+  return undefined;
 }

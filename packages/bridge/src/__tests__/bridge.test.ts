@@ -118,7 +118,6 @@ describe('Multi-CLI invocation & stream parser', () => {
     expect(agy.args).toEqual([
       '--no-server',
       '--output-format=stream-json',
-      '--disable-slash-commands',
       '--add-dir',
       '/repo/backend',
       '--resume=conv-123',
@@ -1039,5 +1038,128 @@ describe('Concise path compactor, fuzzy IDE badge resolver & active turns API (v
     expect(locSvg.elementId).toBeUndefined();
     expect(locSvg.anchor?.exact).toContain('B+树三层千万级扇出对比图');
     expect(locSvg.sectionHeading).toBe('B8 · 分布式事务与最终一致性');
+  });
+
+  it('tracks live ContextUsageSnapshot %, passes /compact raw at index 0, and parses agy checkpoint compaction', () => {
+    // 1. `/compact` slash commands bypass HTML context wrapper so CLI expands them natively
+    const rawCompact = composeContextualPrompt(
+      {
+        agentId: 'agy',
+        prompt: '  /compact 保留分布式事务与 Harness 对比结论  ',
+        htmlContext: {
+          pageTitle: '深挖全书',
+          selectedText: '不应该包进斜杠指令里的引用'
+        }
+      },
+      { readOnly: true, hasRepo: false, isFollowupTurnInSameProcess: true }
+    );
+    expect(rawCompact).toBe('/compact 保留分布式事务与 Harness 对比结论');
+
+    // 2. Normal questions put `userQuestion` on Line 1 for clean native CLI conversation titles,
+    // and `extractCleanUserPromptParts` round-trips both question-first and legacy layouts!
+    const normalPrompt = composeContextualPrompt(
+      {
+        agentId: 'agy',
+        prompt: '为什么 Saga 缺隔离性？',
+        htmlContext: {
+          pageTitle: '深挖全书',
+          sectionHeading: 'B8 · 分布式事务',
+          selectedText: '④ Saga（ACD 缺 I）'
+        }
+      },
+      { readOnly: true, hasRepo: false, isFollowupTurnInSameProcess: false }
+    );
+    expect(normalPrompt.startsWith('为什么 Saga 缺隔离性？\n')).toBe(true);
+    const unwrappedNew = extractCleanUserPromptParts(`<USER_REQUEST>\n${normalPrompt}\n</USER_REQUEST>`);
+    expect(unwrappedNew.text).toBe('为什么 Saga 缺隔离性？');
+    expect(unwrappedNew.attachedExcerpt).toBe('④ Saga（ACD 缺 I）');
+    expect(unwrappedNew.attachedSectionHeading).toBe('B8 · 分布式事务');
+
+    // 3. `parseCliOutputLine` emits real-time `usage` % on `agent_response` AND handles `/compact` `checkpoint`!
+    const state: StreamParserState = {
+      emittedIncrementalDelta: false,
+      fullText: '',
+      agentId: 'agy',
+      isSlashCompact: false
+    };
+    parseCliOutputLine(
+      JSON.stringify({
+        event: 'init',
+        conversation_id: 'conv-ctx-1',
+        init: { model: 'gemini-4-neon-high' }
+      }),
+      state
+    );
+
+    const stepEvs = parseCliOutputLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 118,
+          state: 'DONE',
+          step_type: 'agent_response',
+          text_delta: '结论。',
+          duration_seconds: 12.4,
+          usage: {
+            input_tokens: 3892,
+            cache_read_tokens: 172030,
+            output_tokens: 2545,
+            thinking_tokens: 1523
+          }
+        }
+      }),
+      state
+    );
+    // Both `delta`, thinking `status`, AND `usage` must be emitted even when `text_delta` is on `DONE`!
+    expect(stepEvs.some((e) => e.type === 'delta')).toBe(true);
+    expect(stepEvs.some((e) => e.type === 'status')).toBe(true);
+    const usageEv = stepEvs.find((e) => e.type === 'usage') as any;
+    expect(usageEv).toBeDefined();
+    expect(usageEv.usage.contextTokens).toBe(3892 + 172030 + 2545);
+    expect(usageEv.usage.contextWindowLimit).toBe(1_000_000);
+    expect(usageEv.usage.usagePercent).toBe(17.8);
+
+    // 4. Now simulate `/compact` turn (`step_type: "checkpoint"` + empty `result`)
+    const compactState: StreamParserState = {
+      emittedIncrementalDelta: false,
+      fullText: '',
+      agentId: 'agy',
+      modelId: 'gemini-4-neon-high',
+      isSlashCompact: true,
+      latestUsage: usageEv.usage
+    };
+    const cpEvs = parseCliOutputLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 120,
+          state: 'DONE',
+          step_type: 'checkpoint',
+          duration_seconds: 6.2,
+          usage: {
+            input_tokens: 3500,
+            cache_read_tokens: 174967,
+            output_tokens: 620,
+            thinking_tokens: 80
+          }
+        }
+      }),
+      compactState
+    );
+    const cpUsage = cpEvs.find((e) => e.type === 'usage') as any;
+    expect(cpUsage?.usage.compacted).toBe(true);
+    expect(cpUsage?.usage.preCompactTokens).toBe(178467);
+    expect(cpUsage?.usage.contextTokens).toBeLessThan(20_000);
+
+    const cpResEvs = parseCliOutputLine(
+      JSON.stringify({
+        event: 'result',
+        result: { status: 'SUCCESS', response: '' }
+      }),
+      compactState
+    );
+    const confirmDelta = cpResEvs.find((e) => e.type === 'delta') as any;
+    expect(confirmDelta?.text).toContain('/compact');
+    expect(confirmDelta?.text).toContain('178.5K');
   });
 });
