@@ -33,6 +33,7 @@ const agentsContainer = document.getElementById('agentsContainer') as HTMLDivEle
 const btnAddAgent = document.getElementById('btnAddAgent') as HTMLButtonElement;
 
 const workspacesContainer = document.getElementById('workspacesContainer') as HTMLDivElement;
+const btnPickFinderWorkspace = document.getElementById('btnPickFinderWorkspace') as HTMLButtonElement;
 const btnAddWorkspace = document.getElementById('btnAddWorkspace') as HTMLButtonElement;
 
 const defaultThemeSelect = document.getElementById('defaultTheme') as HTMLSelectElement;
@@ -151,10 +152,18 @@ function renderAgents(): void {
               </div>
             </div>
             <div class="field">
-              <label>独立代理 URL / 指定模型 (可选)</label>
-              <div style="display:grid;grid-template-columns:1.3fr 1fr;gap:6px;">
+              <label>独立代理 URL / 默认模型 / 默认思考强度 (可选)</label>
+              <div style="display:grid;grid-template-columns:1.3fr 1fr 0.8fr;gap:6px;">
                 <input type="text" data-field="customProxyUrl" value="${escapeHtml(agent.customProxyUrl || '')}" placeholder="http://127.0.0.1:7890" />
                 <input type="text" data-field="model" value="${escapeHtml(agent.model || '')}" placeholder="默认模型" />
+                <select data-field="effort">
+                  <option value="" ${!agent.effort ? 'selected' : ''}>默认强度</option>
+                  <option value="low" ${agent.effort === 'low' ? 'selected' : ''}>Low</option>
+                  <option value="medium" ${agent.effort === 'medium' ? 'selected' : ''}>Medium</option>
+                  <option value="high" ${agent.effort === 'high' ? 'selected' : ''}>High</option>
+                  <option value="xhigh" ${agent.effort === 'xhigh' ? 'selected' : ''}>XHigh</option>
+                  <option value="max" ${agent.effort === 'max' ? 'selected' : ''}>Max</option>
+                </select>
               </div>
             </div>
           </div>
@@ -199,7 +208,10 @@ function renderWorkspaces(): void {
         </div>
         <div class="field">
           <label>本机绝对路径 (仅存本机，不进 HTML)</label>
-          <input type="text" data-ws-field="path" value="${escapeHtml(ws.path)}" placeholder="/Users/.../your-repo" />
+          <div style="display:flex;gap:6px;align-items:center;">
+            <input type="text" data-ws-field="path" value="${escapeHtml(ws.path)}" placeholder="/Users/.../your-repo" />
+            <button type="button" class="btn" data-action="browse-ws" title="唤起 Finder 选择目录">📂 选择</button>
+          </div>
         </div>
         <div class="field">
           <label>点击徽章唤起 IDE</label>
@@ -215,6 +227,34 @@ function renderWorkspaces(): void {
         </div>
       </div>
     `;
+
+    row.querySelector('[data-action="browse-ws"]')?.addEventListener('click', async (ev) => {
+      const btn = ev.currentTarget as HTMLButtonElement;
+      const pathInput = row.querySelector('[data-ws-field="path"]') as HTMLInputElement;
+      const aliasInput = row.querySelector('[data-ws-field="alias"]') as HTMLInputElement;
+      btn.disabled = true;
+      btn.textContent = '选择中...';
+      try {
+        const res = await chrome.runtime.sendMessage({
+          type: 'bridge:pickDirectory',
+          payload: {
+            defaultPath: pathInput.value.trim() || undefined,
+            registerWorkspace: false
+          }
+        });
+        if (res?.ok && !res.cancelled && res.path) {
+          pathInput.value = res.path;
+          const curAlias = aliasInput.value.trim();
+          if (!curAlias || /^repo-\d+$/.test(curAlias)) {
+            const base = String(res.path).split(/[\\/]/).filter(Boolean).pop() || 'workspace';
+            aliasInput.value = base;
+          }
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '📂 选择';
+      }
+    });
 
     row.querySelector('[data-action="remove-ws"]')?.addEventListener('click', () => {
       syncDomToConfig();
@@ -262,6 +302,7 @@ function syncDomToConfig(): void {
         proxyMode: (getVal('proxyMode') as AgentProxyMode) || 'off',
         customProxyUrl: getVal('customProxyUrl') || undefined,
         model: getVal('model') || undefined,
+        effort: getVal('effort') || undefined,
         readOnlyDefault: getChk('readOnlyDefault'),
         env: Object.keys(env).length > 0 ? env : undefined
       } satisfies AgentProfile;
@@ -294,6 +335,34 @@ btnAddAgent.addEventListener('click', () => {
     argsTemplate: ['{{prompt}}']
   });
   renderAgents();
+});
+
+btnPickFinderWorkspace?.addEventListener('click', async () => {
+  syncDomToConfig();
+  btnPickFinderWorkspace.disabled = true;
+  const prevText = btnPickFinderWorkspace.textContent || '📂 唤起 Finder 选择目录';
+  btnPickFinderWorkspace.textContent = '请在 Finder 中选择...';
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: 'bridge:pickDirectory',
+      payload: {
+        defaultPath: currentConfig.workspaces[0]?.path || undefined,
+        registerWorkspace: true
+      }
+    });
+    if (res?.ok && !res.cancelled && res.config) {
+      currentConfig = res.config;
+      renderWorkspaces();
+      saveMsg.textContent = `已添加并保存工作目录：${res.workspace?.alias || res.path}`;
+      saveMsg.style.color = 'var(--emerald)';
+    } else if (res && !res.ok) {
+      saveMsg.textContent = `唤起目录选择失败: ${res.error || '请确认本地 Bridge 已更新重启'}`;
+      saveMsg.style.color = 'var(--rose)';
+    }
+  } finally {
+    btnPickFinderWorkspace.disabled = false;
+    btnPickFinderWorkspace.textContent = prevText;
+  }
 });
 
 btnAddWorkspace.addEventListener('click', () => {

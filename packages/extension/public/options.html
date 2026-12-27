@@ -516,10 +516,13 @@
       <section id="sec-repos" class="section-card">
         <div class="section-head">
           <div>
-            <h2>本地源码仓库别名</h2>
+            <h2>本地工作目录 / 源码仓库别名</h2>
             <p>HTML 便签内仅记录逻辑别名（如 <code class="inline">summary-agent-chat</code>），绝不写入本机绝对路径，安全同步任意云盘。</p>
           </div>
-          <button id="btnAddWorkspace" class="btn" type="button">+ 添加仓库</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button id="btnPickFinderWorkspace" class="btn solid" type="button">📂 唤起 Finder 选择目录</button>
+            <button id="btnAddWorkspace" class="btn" type="button">+ 手动添加</button>
+          </div>
         </div>
         <div class="section-body" id="workspacesContainer"></div>
       </section>

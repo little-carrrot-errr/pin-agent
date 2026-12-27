@@ -1,3 +1,5 @@
+export const BRIDGE_VERSION = '0.5.0';
+
 export type GlobalProxyMode = 'url' | 'shell';
 
 export interface GlobalProxyConfig {
@@ -37,15 +39,20 @@ export interface AgentProfile {
   customProxyUrl?: string;
   /** Default to read-only codebase inspection mode so Q&A never mutates source repos */
   readOnlyDefault: boolean;
-  /** Optional model override */
+  /** Optional default model override */
   model?: string;
+  /** Optional default reasoning effort override ('low' | 'medium' | 'high' | 'xhigh' | 'max') */
+  effort?: string;
   /** Custom per-agent env vars (e.g. ANTHROPIC_BASE_URL) */
   env?: Record<string, string>;
-  /** Custom CLI args template when protocol === 'custom-template'. Placeholders: {{prompt}}, {{workspace}}, {{sessionId}} */
+  /** Custom CLI args template when protocol === 'custom-template'. Placeholders: {{prompt}}, {{workspace}}, {{sessionId}}, {{model}}, {{effort}} */
   argsTemplate?: string[];
 }
 
 export type IdeScheme = 'vscode' | 'cursor' | 'idea' | 'antigravity';
+
+/** Special virtual alias meaning "use the directory of the active local HTML file" */
+export const HTML_DIR_WORKSPACE_ALIAS = '__html_dir__';
 
 export interface WorkspaceAlias {
   /** Logical repo name stored in HTML (e.g. 'summary-agent-chat') — prevents leaking local private paths */
@@ -53,6 +60,62 @@ export interface WorkspaceAlias {
   /** Machine-local absolute directory path stored ONLY in ~/.pin-agent/config.json */
   path: string;
   ideScheme?: IdeScheme;
+}
+
+export interface CliEffortOption {
+  id: string;
+  shortLabel: string;
+  label: string;
+  /** For CLIs like `agy` where thinking strength maps to a specific model variant slug (e.g. `gemini-4-neon-xhigh`) */
+  resolvedModelId?: string;
+}
+
+export interface CliModelFamilyOption {
+  id: string;
+  label: string;
+  description?: string;
+  /** Model flag value when effort is passed via a separate flag or when family has fixed effort */
+  modelId?: string;
+  defaultEffort?: string;
+  efforts: CliEffortOption[];
+}
+
+export interface CliModelCatalog {
+  agentId: string;
+  /** Detected default model label from the user's CLI config (e.g. 'Gemini Carbon (High)' or 'Claude-Opus-4.8') */
+  cliDefaultModelLabel?: string;
+  cliDefaultFamilyId?: string;
+  cliDefaultEffort?: string;
+  /** True when CLI takes a separate `--effort` / `-c` / `--variant` flag; false when effort is encoded in `resolvedModelId` */
+  supportsSeparateEffortFlag: boolean;
+  families: CliModelFamilyOption[];
+  fetchedLive: boolean;
+  updatedAt: string;
+}
+
+export interface CliSessionSummary {
+  sessionId: string;
+  agentId: string;
+  title: string;
+  preview: string;
+  updatedAt: string;
+  stepCount?: number;
+  /** Display folder / repo alias label (never leaks private home prefix into HTML) */
+  workspaceLabel?: string;
+  /** Exact, ancestor/descendant, or unrelated to the active working directory */
+  workdirRelation: 'exact' | 'related' | 'other';
+  status?: 'active' | 'idle';
+}
+
+export interface CliSessionHistoryTurn {
+  role: 'user' | 'assistant';
+  text: string;
+  thoughts?: string;
+  attachedExcerpt?: string;
+  attachedAnchor?: TextQuoteAnchor;
+  attachedSectionHeading?: string;
+  attachedFileUrl?: string;
+  createdAt?: string;
 }
 
 export type NoteTheme = 'amber' | 'clean' | 'margin';
@@ -71,7 +134,7 @@ export interface TextQuoteAnchor {
   prefix: string;
   /** Up to 36 chars immediately following selection */
   suffix: string;
-  /** Optional CSS/ID hint of enclosing block (li, p, section#id, etc.) */
+  /** Optional CSS/ID hint of enclosing block (li, p, section#id, svg, etc.) */
   blockHint?: string;
 }
 
@@ -132,6 +195,10 @@ export interface ChatTurnRequest {
   images?: ChatImageAttachment[];
   /** Optional session override: 'off' | 'on' | 'auto' | 'custom' from drawer capsule toggle */
   proxyOverride?: AgentProxyMode;
+  /** Optional per-session model family / model ID override selected in Side Panel */
+  modelOverride?: string;
+  /** Optional per-session reasoning effort override ('low' | 'medium' | 'high' | 'xhigh' | 'max') */
+  effortOverride?: string;
   readOnly?: boolean;
   repoAliases?: string[];
   sessionId?: string;
@@ -141,6 +208,7 @@ export interface ChatTurnRequest {
     selectedText?: string;
     surroundingText?: string;
     sectionHeading?: string;
+    anchor?: TextQuoteAnchor;
   };
 }
 
@@ -153,11 +221,13 @@ export type ChatStreamEvent =
       proxyActive: boolean;
       proxyDetail: string;
       commandPreview: string;
+      resolvedModel?: string;
+      resolvedEffort?: string;
     }
   | { type: 'session'; sessionId: string }
   | { type: 'heartbeat'; elapsedSec: number }
   | { type: 'status'; label: string }
-  | { type: 'thought'; delta: string }
+  | { type: 'thought'; delta: string; stepIndex?: number }
   | {
       type: 'tool';
       name: string;

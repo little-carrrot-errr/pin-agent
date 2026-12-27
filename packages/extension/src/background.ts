@@ -407,6 +407,72 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg?.type === 'ext:jumpToHtmlAnchor') {
+    (async () => {
+      const stripHash = (u?: string) => (u || '').split('#')[0];
+      const wantUrl = stripHash(msg.fileUrl);
+      let targetTab: chrome.tabs.Tab | undefined;
+
+      if (msg.preferredTabId) {
+        const t = await chrome.tabs.get(Number(msg.preferredTabId)).catch(() => null);
+        if (t && (!wantUrl || stripHash(t.url) === wantUrl)) {
+          targetTab = t;
+        }
+      }
+
+      if (!targetTab && wantUrl) {
+        const allTabs = await chrome.tabs.query({});
+        targetTab = allTabs.find((t) => stripHash(t.url) === wantUrl);
+      }
+
+      if (!targetTab) {
+        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (activeTab && (!wantUrl || !wantUrl.startsWith('file://'))) {
+          targetTab = activeTab;
+        }
+      }
+
+      // If original local HTML tab was closed, reopen it automatically and wait for DOM ready!
+      if (!targetTab && wantUrl && (wantUrl.startsWith('file://') || wantUrl.startsWith('http://'))) {
+        const created = await chrome.tabs.create({ url: wantUrl, active: true });
+        targetTab = created;
+        await new Promise<void>((resolve) => {
+          const timeout = setTimeout(resolve, 2500);
+          const listener = (tid: number, info: chrome.tabs.TabChangeInfo) => {
+            if (tid === created.id && info.status === 'complete') {
+              clearTimeout(timeout);
+              chrome.tabs.onUpdated.removeListener(listener);
+              resolve();
+            }
+          };
+          chrome.tabs.onUpdated.addListener(listener);
+        });
+      }
+
+      if (!targetTab?.id) {
+        return { ok: false, error: '未找到对应的 HTML 标签页' };
+      }
+
+      if (!targetTab.active) {
+        await chrome.tabs.update(targetTab.id, { active: true }).catch(() => {});
+      }
+
+      await ensureContentScriptOnTab(targetTab.id);
+      const res = await chrome.tabs
+        .sendMessage(targetTab.id, {
+          type: 'pin-agent:scroll-to-anchor',
+          anchor: msg.anchor,
+          noteId: msg.noteId,
+          sectionHeading: msg.sectionHeading
+        })
+        .catch((e: any) => ({ ok: false, error: e?.message || String(e) }));
+      return { ok: true, tabId: targetTab.id, ...(res || {}) };
+    })()
+      .then(sendResponse)
+      .catch((err: any) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
+
   (async () => {
     switch (msg?.type) {
       case 'ext:openOptions': {
@@ -423,6 +489,42 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return await bridgeFetch('/api/config', {
           method: 'PUT',
           body: JSON.stringify(msg.config as Partial<PinAgentConfig>)
+        });
+      }
+      case 'bridge:getModels': {
+        const qs = new URLSearchParams({
+          agentId: String(msg.agentId || ''),
+          refresh: msg.refresh ? '1' : '0',
+          ...(msg.proxyOverride ? { proxyOverride: String(msg.proxyOverride) } : {})
+        });
+        return await bridgeFetch(`/api/models?${qs.toString()}`, { method: 'GET' });
+      }
+      case 'bridge:pickDirectory': {
+        return await bridgeFetch('/api/fs/pick-directory', {
+          method: 'POST',
+          body: JSON.stringify(msg.payload || {})
+        });
+      }
+      case 'bridge:listSessions': {
+        const qs = new URLSearchParams({
+          agentId: String(msg.agentId || ''),
+          ...(msg.workspaceAlias ? { workspaceAlias: String(msg.workspaceAlias) } : {}),
+          ...(msg.htmlFilePath ? { htmlFilePath: String(msg.htmlFilePath) } : {}),
+          includeAllDirs: msg.includeAllDirs ? '1' : '0'
+        });
+        return await bridgeFetch(`/api/sessions?${qs.toString()}`, { method: 'GET' });
+      }
+      case 'bridge:getSessionMessages': {
+        const qs = new URLSearchParams({
+          agentId: String(msg.agentId || ''),
+          sessionId: String(msg.sessionId || '')
+        });
+        return await bridgeFetch(`/api/sessions/messages?${qs.toString()}`, { method: 'GET' });
+      }
+      case 'bridge:abortDialog': {
+        return await bridgeFetch('/api/chat/abort', {
+          method: 'POST',
+          body: JSON.stringify({ dialogId: msg.dialogId })
         });
       }
       case 'bridge:testProxy': {

@@ -6,6 +6,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import {
   BUILTIN_TEMPLATES,
+  HTML_DIR_WORKSPACE_ALIAS,
   type AgentProfile,
   type ChatStreamEvent,
   type ChatTurnRequest,
@@ -13,6 +14,11 @@ import {
   type DistillNoteRequest,
   type PinAgentConfig
 } from '@pin-agent/shared';
+import {
+  getModelCatalogForAgent,
+  resolveEffectiveModelAndEffort
+} from './model-catalog.js';
+import { recordPinAgentSessionTurn } from './session-history.js';
 import {
   SHELL_STDOUT_SENTINEL,
   buildShellWrappedSpawn,
@@ -269,8 +275,12 @@ export function buildPersistentCliInvocation(
   readOnly: boolean,
   cwd: string,
   resumeSessionId?: string,
-  lowEffortFastMode = false
+  lowEffortFastMode = false,
+  resolvedModelEffort?: { modelArg?: string; effortArg?: string }
 ): BuiltCliInvocation {
+  const effectiveModel = resolvedModelEffort?.modelArg || agent.model;
+  const effectiveEffort = resolvedModelEffort?.effortArg || agent.effort;
+
   if (kind === 'agy-stream') {
     const args: string[] = [
       '--input-format=stream-json',
@@ -287,7 +297,7 @@ export function buildPersistentCliInvocation(
         // User explicitly switched Side Panel to writable mode ("✏️ 可改 HTML") -> grant headless tool execution
         args.push('--dangerously-skip-permissions');
       }
-      if (agent.model) args.push(`--model=${agent.model}`);
+      if (effectiveModel) args.push(`--model=${effectiveModel}`);
     }
     for (const dir of workspacePaths) {
       args.push('--add-dir', dir);
@@ -308,9 +318,11 @@ export function buildPersistentCliInvocation(
   ];
   if (lowEffortFastMode) {
     args.push('--effort', 'low', '--tools', '');
+  } else if (effectiveEffort) {
+    args.push('--effort', effectiveEffort);
   }
   args.push('--permission-mode', readOnly ? 'plan' : 'bypassPermissions');
-  if (agent.model) args.push('--model', agent.model);
+  if (!lowEffortFastMode && effectiveModel) args.push('--model', effectiveModel);
   for (const dir of workspacePaths) {
     args.push('--add-dir', dir);
   }
@@ -325,11 +337,14 @@ export function buildCliInvocation(
   readOnly: boolean,
   sessionId?: string,
   fallbackCwd?: string,
-  imagePaths: string[] = []
+  imagePaths: string[] = [],
+  resolvedModelEffort?: { modelArg?: string; effortArg?: string }
 ): BuiltCliInvocation {
   const primaryCwd = workspacePaths[0] || fallbackCwd || process.cwd();
   const id = agent.id.toLowerCase();
   const cmdBase = agent.command.split(/[\\/]/).pop()?.toLowerCase() || id;
+  const effectiveModel = resolvedModelEffort?.modelArg || agent.model;
+  const effectiveEffort = resolvedModelEffort?.effortArg || agent.effort;
 
   if (agent.protocol === 'custom-template' && Array.isArray(agent.argsTemplate) && agent.argsTemplate.length > 0) {
     let usedPromptPlaceholder = false;
@@ -340,6 +355,8 @@ export function buildCliInvocation(
           .replace(/\{\{prompt\}\}/g, fullPrompt)
           .replace(/\{\{workspace\}\}/g, primaryCwd)
           .replace(/\{\{sessionId\}\}/g, sessionId || '')
+          .replace(/\{\{model\}\}/g, effectiveModel || '')
+          .replace(/\{\{effort\}\}/g, effectiveEffort || '')
           .replace(/\{\{images\}\}/g, imagePaths.join(' '));
       })
       .filter((t) => t.length > 0);
@@ -355,7 +372,7 @@ export function buildCliInvocation(
   if (cmdBase === 'agy' || id === 'agy') {
     const args: string[] = ['--output-format=stream-json', '--disable-slash-commands'];
     if (!readOnly) args.push('--dangerously-skip-permissions');
-    if (agent.model) args.push(`--model=${agent.model}`);
+    if (effectiveModel) args.push(`--model=${effectiveModel}`);
     for (const dir of workspacePaths) {
       args.push('--add-dir', dir);
     }
@@ -374,7 +391,8 @@ export function buildCliInvocation(
       'stream-json'
     ];
     args.push('--permission-mode', readOnly ? 'plan' : 'bypassPermissions');
-    if (agent.model) args.push('--model', agent.model);
+    if (effectiveModel) args.push('--model', effectiveModel);
+    if (effectiveEffort) args.push('--effort', effectiveEffort);
     for (const dir of workspacePaths) {
       args.push('--add-dir', dir);
     }
@@ -385,7 +403,8 @@ export function buildCliInvocation(
   // 3. OpenCode (`opencode`)
   if (cmdBase === 'opencode' || id === 'opencode') {
     const args: string[] = ['run', '--format', 'json'];
-    if (agent.model) args.push('--model', agent.model);
+    if (effectiveModel) args.push('--model', effectiveModel);
+    if (effectiveEffort) args.push('--variant', effectiveEffort);
     if (sessionId) args.push('--session', sessionId);
     for (const img of imagePaths) {
       args.push('-f', img);
@@ -397,7 +416,7 @@ export function buildCliInvocation(
   // 4. Gemini CLI (`gemini`)
   if (cmdBase === 'gemini' || id === 'gemini') {
     const args: string[] = ['-o', 'stream-json', '--approval-mode', readOnly ? 'plan' : 'yolo'];
-    if (agent.model) args.push('-m', agent.model);
+    if (effectiveModel) args.push('-m', effectiveModel);
     for (const dir of workspacePaths) {
       args.push('--include-directories', dir);
     }
@@ -409,16 +428,20 @@ export function buildCliInvocation(
   // 5. OpenAI Codex (`codex`)
   if (cmdBase === 'codex' || id === 'codex') {
     const imgArgs = imagePaths.flatMap((img) => ['-i', img]);
+    const effortArgs = effectiveEffort
+      ? ['-c', `model_reasoning_effort="${effectiveEffort}"`]
+      : [];
     const args: string[] = sessionId
-      ? ['exec', 'resume', sessionId, '--json', ...imgArgs, '-']
+      ? ['exec', 'resume', sessionId, '--json', ...effortArgs, ...imgArgs, '-']
       : [
           'exec',
           '--json',
           ...(readOnly ? ['--sandbox', 'read-only'] : ['--full-auto']),
+          ...effortArgs,
           ...imgArgs,
           '-'
         ];
-    if (agent.model) args.push('-m', agent.model);
+    if (effectiveModel) args.push('-m', effectiveModel);
     return { command: agent.command, args, stdinText: fullPrompt, cwd: primaryCwd };
   }
 
@@ -435,13 +458,16 @@ export interface StreamParserState {
   fullText: string;
   sessionId?: string;
   turnDone?: boolean;
+  turnStartStepIndex?: number;
   emittedThoughtStepIndices?: Set<number>;
+  emittedNarrationStepIndices?: Set<number>;
 }
 
-async function emitNewAgyTranscriptThoughts(
+async function emitNewAgyTranscriptUpdates(
   sessionId: string | undefined,
   state: StreamParserState,
-  onEvent: (ev: ChatStreamEvent) => void
+  onEvent: (ev: ChatStreamEvent) => void,
+  beforeToolStepIndex?: number
 ): Promise<void> {
   if (!sessionId) return;
   try {
@@ -459,18 +485,45 @@ async function emitNewAgyTranscriptThoughts(
     if (!state.emittedThoughtStepIndices) {
       state.emittedThoughtStepIndices = new Set<number>();
     }
+    if (!state.emittedNarrationStepIndices) {
+      state.emittedNarrationStepIndices = new Set<number>();
+    }
+    const minStep = typeof state.turnStartStepIndex === 'number' ? state.turnStartStepIndex : -1;
+
     for (const line of raw.split(/\r?\n/)) {
       const t = line.trim();
       if (!t.startsWith('{')) continue;
       const entry = JSON.parse(t);
+      const stepIdx = typeof entry.step_index === 'number' ? entry.step_index : -1;
+      if (stepIdx <= minStep) continue;
+
       if (
-        typeof entry.step_index === 'number' &&
         typeof entry.thinking === 'string' &&
         entry.thinking.trim() &&
-        !state.emittedThoughtStepIndices.has(entry.step_index)
+        !state.emittedThoughtStepIndices.has(stepIdx)
       ) {
-        state.emittedThoughtStepIndices.add(entry.step_index);
-        onEvent({ type: 'thought', delta: entry.thinking.trim() + '\n' });
+        state.emittedThoughtStepIndices.add(stepIdx);
+        onEvent({
+          type: 'thought',
+          delta: entry.thinking.trim(),
+          stepIndex: stepIdx
+        });
+      }
+
+      // Emit intermediate assistant narration (spoken BEFORE a tool call) so timeline interleaves prose & tools naturally!
+      if (
+        typeof beforeToolStepIndex === 'number' &&
+        stepIdx < beforeToolStepIndex &&
+        !state.emittedIncrementalDelta &&
+        (entry.type === 'PLANNER_RESPONSE' || entry.source === 'MODEL') &&
+        typeof entry.content === 'string' &&
+        entry.content.trim() &&
+        !state.emittedNarrationStepIndices.has(stepIdx)
+      ) {
+        state.emittedNarrationStepIndices.add(stepIdx);
+        const chunk = (state.fullText ? '\n\n' : '') + entry.content.trim() + '\n\n';
+        state.fullText += chunk;
+        onEvent({ type: 'delta', text: chunk });
       }
     }
   } catch {
@@ -554,12 +607,19 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
       const stepType = String(su.step_type || su.stepType || '');
 
       if (stepType === 'user_input' && su.state === 'DONE') {
+        if (typeof su.step_index === 'number') {
+          state.turnStartStepIndex = su.step_index;
+        }
         events.push({ type: 'status', label: '已接收上下文，模型正在思考...' });
       }
 
       const thinkDelta = su.thinking_delta ?? su.thinkingDelta ?? su.thinking;
       if (typeof thinkDelta === 'string' && thinkDelta) {
-        events.push({ type: 'thought', delta: thinkDelta });
+        events.push({
+          type: 'thought',
+          delta: thinkDelta,
+          stepIndex: typeof su.step_index === 'number' ? su.step_index : undefined
+        });
       }
 
       const textDelta = su.text_delta ?? su.textDelta;
@@ -632,9 +692,13 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
         events.push({ type: 'error', message: String(r.error) });
         return events;
       }
-      if (typeof r.response === 'string' && r.response && !state.fullText) {
-        state.fullText = r.response;
-        events.push({ type: 'delta', text: r.response });
+      if (typeof r.response === 'string' && r.response && !state.emittedIncrementalDelta) {
+        const trimmedResp = r.response.trim();
+        if (trimmedResp && !state.fullText.trim().endsWith(trimmedResp)) {
+          const prefix = state.fullText && !state.fullText.endsWith('\n\n') ? '\n\n' : '';
+          state.fullText += prefix + r.response;
+          events.push({ type: 'delta', text: prefix + r.response });
+        }
       }
       if (Array.isArray(r.denied_actions) && r.denied_actions.length > 0 && !state.fullText) {
         const names = r.denied_actions
@@ -911,26 +975,58 @@ function spawnPersistentSession(
     if (active.state.sessionId) {
       sess.sessionId = active.state.sessionId;
     }
+
+    const firstToolStart = parsed.find((ev) => ev.type === 'tool' && ev.state === 'start');
+    let toolStepIdx: number | undefined;
+    if (firstToolStart && sess.kind === 'agy-stream') {
+      try {
+        const rawObj = JSON.parse(line);
+        if (typeof rawObj?.step_update?.step_index === 'number') {
+          toolStepIdx = rawObj.step_update.step_index;
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const finalizeIfTurnDone = () => {
+      if (active.state.turnDone && sess.activeTurn === active) {
+        sess.activeTurn = null;
+        touchIdleTimer(sess);
+        active.onEvent({
+          type: 'done',
+          fullText: active.state.fullText,
+          sessionId: sess.sessionId
+        });
+        active.resolve({
+          fullText: active.state.fullText,
+          sessionId: sess.sessionId
+        });
+      }
+    };
+
+    if (sess.kind === 'agy-stream' && sess.sessionId && typeof toolStepIdx === 'number') {
+      // Flush preceding thought & intermediate narration from transcript BEFORE emitting the tool row!
+      void emitNewAgyTranscriptUpdates(
+        sess.sessionId,
+        active.state,
+        active.onEvent,
+        toolStepIdx
+      ).finally(() => {
+        for (const ev of parsed) active.onEvent(ev);
+        finalizeIfTurnDone();
+      });
+      return;
+    }
+
     for (const ev of parsed) {
       active.onEvent(ev);
     }
     if (sess.kind === 'agy-stream' && sess.sessionId && !active.state.turnDone) {
-      void emitNewAgyTranscriptThoughts(sess.sessionId, active.state, active.onEvent);
+      void emitNewAgyTranscriptUpdates(sess.sessionId, active.state, active.onEvent);
     }
 
-    if (active.state.turnDone) {
-      sess.activeTurn = null;
-      touchIdleTimer(sess);
-      active.onEvent({
-        type: 'done',
-        fullText: active.state.fullText,
-        sessionId: sess.sessionId
-      });
-      active.resolve({
-        fullText: active.state.fullText,
-        sessionId: sess.sessionId
-      });
-    }
+    finalizeIfTurnDone();
   });
 
   const rlErr = readline.createInterface({ input: child.stderr });
@@ -998,19 +1094,44 @@ async function runPersistentTurn(
   imagePaths: string[],
   readOnly: boolean,
   sandboxDir: string,
+  resolvedModelEffort: { modelArg?: string; effortArg?: string },
   onEvent: (event: ChatStreamEvent) => void,
   signal?: AbortSignal
 ): Promise<{ fullText: string; sessionId?: string }> {
   const dialogId = req.dialogId!;
   const proxyExec = await resolveProxyForAgent(config, agent, req.proxyOverride);
   const cwd = resolveCwdForTurn(workspacePaths, req.htmlContext?.filePath, readOnly, sandboxDir);
-  const fingerprint = `${agent.id}::${proxyExec.effectiveMode}::${proxyExec.proxyActive}::${allowedDirs.join(',')}::${cwd}::${readOnly}`;
+  const fingerprint = [
+    agent.id,
+    proxyExec.effectiveMode,
+    String(proxyExec.proxyActive),
+    allowedDirs.join(','),
+    cwd,
+    String(readOnly),
+    resolvedModelEffort.modelArg || '',
+    resolvedModelEffort.effortArg || ''
+  ].join('::');
 
   let sess = persistentSessions.get(dialogId);
   let reusedProcess = false;
 
-  // If existing session has a different agent/repo/proxy config or is busy/dead, recycle it cleanly
-  if (sess && (sess.dead || sess.fingerprint !== fingerprint || sess.activeTurn !== null)) {
+  // Preserve sessionId if the user switched model, effort, proxy, or readOnly/writable mode mid-conversation,
+  // or if they chose a different historical CLI session to `--resume`!
+  let effectiveResumeSessionId = req.sessionId || sess?.sessionId;
+  const sessionSwitchedExplicitly = Boolean(
+    sess && req.sessionId && sess.sessionId && req.sessionId !== sess.sessionId
+  );
+  if (sessionSwitchedExplicitly) {
+    effectiveResumeSessionId = req.sessionId;
+  }
+
+  if (
+    sess &&
+    (sess.dead ||
+      sess.fingerprint !== fingerprint ||
+      sess.activeTurn !== null ||
+      sessionSwitchedExplicitly)
+  ) {
     closePersistentDialogSession(dialogId);
     sess = undefined;
   }
@@ -1024,7 +1145,9 @@ async function runPersistentTurn(
       allowedDirs,
       readOnly,
       cwd,
-      req.sessionId
+      effectiveResumeSessionId,
+      false,
+      resolvedModelEffort
     );
     sess = spawnPersistentSession(
       dialogId,
@@ -1033,7 +1156,7 @@ async function runPersistentTurn(
       kind,
       inv,
       proxyExec,
-      req.sessionId
+      effectiveResumeSessionId
     );
   }
 
@@ -1065,7 +1188,7 @@ async function runPersistentTurn(
     {
       readOnly,
       hasRepo: workspacePaths.length > 0,
-      isFollowupTurnInSameProcess: reusedProcess,
+      isFollowupTurnInSameProcess: reusedProcess || Boolean(effectiveResumeSessionId),
       imagePaths,
       htmlLocation
     }
@@ -1083,7 +1206,9 @@ async function runPersistentTurn(
     proxyDetail: sess.proxyExec.proxyDetail,
     commandPreview: reusedProcess
       ? `[复用常驻进程 PID ${sess.child.pid} · 第 ${sess.turnCount} 轮] ${sess.commandPreview}`
-      : `[新建常驻进程 PID ${sess.child.pid}] ${sess.commandPreview}`
+      : `[新建常驻进程 PID ${sess.child.pid}] ${sess.commandPreview}`,
+    resolvedModel: resolvedModelEffort.modelArg,
+    resolvedEffort: resolvedModelEffort.effortArg
   });
 
   if (sess.sessionId) {
@@ -1165,7 +1290,11 @@ export async function runAgentChatStream(
     throw new Error(`未找到 Agent 配置: ${req.agentId}`);
   }
 
-  const workspacePaths = resolveWorkspacePaths(config, req.repoAliases);
+  const workspacePaths = resolveWorkspacePaths(
+    config,
+    req.repoAliases,
+    req.htmlContext?.filePath
+  );
   const screenshotsDir = await ensureScreenshotsDir();
   const sandboxDir = await ensureSandboxWorkspaceDir();
   const readOnly = req.readOnly ?? agent.readOnlyDefault ?? true;
@@ -1174,6 +1303,56 @@ export async function runAgentChatStream(
     new Set([...workspacePaths, screenshotsDir, ...(htmlDir ? [htmlDir] : [])])
   );
   const imagePaths = await materializeImageAttachments(req.images);
+
+  const catalog = await getModelCatalogForAgent(config, agent.id, {
+    proxyOverride: req.proxyOverride
+  }).catch(() => null);
+  const resolvedModelEffort = resolveEffectiveModelAndEffort(
+    catalog,
+    agent,
+    req.modelOverride,
+    req.effortOverride
+  );
+
+  const persistTurnHistoryIfEligible = (res: { fullText: string; sessionId?: string }) => {
+    if (
+      !res.sessionId ||
+      !res.fullText.trim() ||
+      (req.dialogId && req.dialogId.startsWith('__distiller__'))
+    ) {
+      return;
+    }
+    const activeWorkdir = workspacePaths[0] || resolveHtmlFileDir(req.htmlContext?.filePath);
+    const activeAlias =
+      req.repoAliases?.[0] && req.repoAliases[0] !== HTML_DIR_WORKSPACE_ALIAS
+        ? req.repoAliases[0]
+        : undefined;
+    const nowIso = new Date().toISOString();
+    void recordPinAgentSessionTurn({
+      agentId: agent.id,
+      sessionId: res.sessionId,
+      workspacePath: activeWorkdir,
+      workspaceAlias: activeAlias,
+      userTurn: {
+        role: 'user',
+        text: req.prompt,
+        attachedExcerpt: req.htmlContext?.selectedText,
+        attachedAnchor:
+          req.htmlContext?.anchor ||
+          (req.htmlContext?.selectedText
+            ? { exact: req.htmlContext.selectedText, prefix: '', suffix: '' }
+            : undefined),
+        attachedSectionHeading: req.htmlContext?.sectionHeading,
+        attachedFileUrl: req.htmlContext?.filePath,
+        createdAt: nowIso
+      },
+      assistantTurn: {
+        role: 'assistant',
+        text: res.fullText,
+        createdAt: nowIso
+      }
+    });
+  };
 
   // Snapshot local HTML file BEFORE a writable CLI turn so we can detect live edits & offer 1-click Undo!
   const targetAbsHtml = !readOnly ? resolveLocalHtmlPath(req.htmlContext?.filePath) : undefined;
@@ -1213,6 +1392,7 @@ export async function runAgentChatStream(
       imagePaths,
       readOnly,
       sandboxDir,
+      resolvedModelEffort,
       (ev) => {
         if (ev.type === 'done') {
           bufferedDone = ev;
@@ -1224,6 +1404,7 @@ export async function runAgentChatStream(
     );
     await checkAndEmitHtmlModified();
     if (bufferedDone) onEvent(bufferedDone);
+    persistTurnHistoryIfEligible(res);
     return res;
   }
 
@@ -1269,7 +1450,8 @@ export async function runAgentChatStream(
     readOnly,
     req.sessionId,
     fallbackCwd,
-    imagePaths
+    imagePaths,
+    resolvedModelEffort
   );
   const proxyExec = await resolveProxyForAgent(config, agent, req.proxyOverride);
 
@@ -1296,7 +1478,9 @@ export async function runAgentChatStream(
       reusedProcess: false,
       proxyActive: proxyExec.proxyActive,
       proxyDetail: proxyExec.proxyDetail,
-      commandPreview: `${invocation.command} ${previewArgs}`
+      commandPreview: `${invocation.command} ${previewArgs}`,
+      resolvedModel: resolvedModelEffort.modelArg,
+      resolvedEffort: resolvedModelEffort.effortArg
     });
 
     const state: StreamParserState = {
@@ -1364,7 +1548,9 @@ export async function runAgentChatStream(
       }
       await checkAndEmitHtmlModified();
       onEvent({ type: 'done', fullText: state.fullText, sessionId: state.sessionId });
-      resolve({ fullText: state.fullText, sessionId: state.sessionId });
+      const finalRes = { fullText: state.fullText, sessionId: state.sessionId };
+      persistTurnHistoryIfEligible(finalRes);
+      resolve(finalRes);
     });
   });
 }
@@ -1783,10 +1969,19 @@ export function simpleMarkdownToHtml(md: string): string {
     .replace(/@@CODEBLOCK_(\d+)@@/g, (_m, idx) => blocks[Number(idx)] || '');
 }
 
-function resolveWorkspacePaths(config: PinAgentConfig, aliases?: string[]): string[] {
+function resolveWorkspacePaths(
+  config: PinAgentConfig,
+  aliases?: string[],
+  htmlFilePath?: string
+): string[] {
   if (!Array.isArray(aliases) || aliases.length === 0) return [];
   const paths: string[] = [];
   for (const alias of aliases) {
+    if (alias === HTML_DIR_WORKSPACE_ALIAS) {
+      const hDir = resolveHtmlFileDir(htmlFilePath);
+      if (hDir) paths.push(hDir);
+      continue;
+    }
     const found = config.workspaces.find((w) => w.alias === alias);
     if (found?.path) paths.push(found.path);
   }

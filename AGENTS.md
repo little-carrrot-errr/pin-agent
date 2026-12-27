@@ -120,7 +120,27 @@ Once `verify` and `/api/health` are green, give the user a concise summary conta
 
 ---
 
-## 3. Codebase Architecture Quick Reference (For Contributors & Maintenance Agents)
+## 3. Autonomous Upgrade Runbook (When User Asks to "Update PinAgent")
+
+When a user asks you to pull updates or upgrade an existing PinAgent clone:
+1. Pull latest `main` and rebuild all workspace packages:
+   ```bash
+   pnpm update:self
+   # Or manually:
+   # git pull --ff-only origin main && pnpm install && pnpm build && bash scripts/install-skill.sh
+   ```
+2. Restart the Bridge daemon without dropping active user streams:
+   - On macOS with LaunchAgent installed (`~/Library/LaunchAgents/com.pinagent.bridge.plist`):
+     ```bash
+     node packages/bridge/dist/cli.js service restart
+     node packages/bridge/dist/cli.js service status
+     ```
+   - Otherwise stop the existing process on port `17321` and launch `node packages/bridge/dist/cli.js start` (or install LaunchAgent via `node packages/bridge/dist/cli.js service install`).
+3. Verify `curl -fsS http://127.0.0.1:17321/api/health` matches the latest `version` in `package.json`, then remind the user to click **🔄 Reload** on **PinAgent** at `chrome://extensions`.
+
+---
+
+## 4. Codebase Architecture Quick Reference (For Contributors & Maintenance Agents)
 
 - `packages/shared/src/index.ts`: Canonical TypeScript types (`PinAgentConfig`, `AgentProfile`, `StickyNotePayload`, `ChatStreamEvent`), built-in CLI presets, and note distillation templates.
 - `packages/html-runtime/src/index.ts`: Zero-dependency ~4KB vanilla CSS+JS runtime injected into annotated `.html` files so sticky notes expand/collapse, clone multi-references, and render a floating TOC dock 100% offline on any cloud drive without the extension.

@@ -6,11 +6,15 @@ import {
   renderInlineAnchorHtml,
   renderStickyNoteCardHtml
 } from '@pin-agent/html-runtime';
-import type {
-  ChatTurnRequest,
-  DistillNoteRequest,
-  PinAgentConfig,
-  SaveNoteToHtmlRequest
+import {
+  BRIDGE_VERSION,
+  type AgentProxyMode,
+  type ChatStreamEvent,
+  type ChatTurnRequest,
+  type DistillNoteRequest,
+  type IdeScheme,
+  type PinAgentConfig,
+  type SaveNoteToHtmlRequest
 } from '@pin-agent/shared';
 import {
   detectInstalledAgents,
@@ -26,17 +30,24 @@ import {
   distillConversationToNote,
   getActivePersistentSessionsInfo,
   prewarmDistillerSession,
+  resolveHtmlFileDir,
   resolveLocalHtmlPath,
   runAgentChatStream
 } from './cli-runner.js';
 import { applyDiscoveryToConfig, discoverLocalEnvironment } from './discover.js';
+import { pickDirectoryNative, registerWorkspaceDirectory } from './finder-picker.js';
 import { saveStickyNoteToHtmlFile } from './html-patcher.js';
+import { getModelCatalogForAgent } from './model-catalog.js';
 import {
   inspectShellProxyHook,
   maskProxyCredentials,
   parseHostPortFromProxyUrl,
   probeTcpPort
 } from './proxy.js';
+import {
+  listHistoricalCliSessions,
+  loadHistoricalCliSessionMessages
+} from './session-history.js';
 
 export interface BridgeServerHandle {
   server: http.Server;
@@ -45,6 +56,21 @@ export interface BridgeServerHandle {
   token: string;
   close: () => Promise<void>;
 }
+
+interface ManagedBackgroundTurn {
+  dialogId: string;
+  agentId: string;
+  startedAt: number;
+  finished: boolean;
+  events: ChatStreamEvent[];
+  rawCount: number;
+  subscribers: Set<(ev: ChatStreamEvent) => void>;
+  abortController: AbortController;
+  heartbeatTimer: NodeJS.Timeout;
+  cleanupTimer?: NodeJS.Timeout;
+}
+
+const COMPLETED_TURN_RETAIN_MS = 15 * 60 * 1000;
 
 function isAuthorizedRequest(req: http.IncomingMessage, expectedToken: string): boolean {
   const origin = req.headers.origin;
@@ -120,7 +146,24 @@ export async function startBridgeServer(opts?: {
   const initialCfg = await loadConfig();
   const host = opts?.host || initialCfg.host || '127.0.0.1';
   const requestedPort = opts?.port ?? initialCfg.port ?? 17321;
-  let inFlightStreams = 0;
+  let directInFlightStreams = 0;
+  const managedTurns = new Map<string, ManagedBackgroundTurn>();
+
+  const countInFlightStreams = (): number => {
+    let activeManaged = 0;
+    for (const t of managedTurns.values()) {
+      if (!t.finished) activeManaged++;
+    }
+    return directInFlightStreams + activeManaged;
+  };
+
+  const cleanupManagedTurn = (dialogId: string) => {
+    const existing = managedTurns.get(dialogId);
+    if (!existing) return;
+    clearInterval(existing.heartbeatTimer);
+    if (existing.cleanupTimer) clearTimeout(existing.cleanupTimer);
+    managedTurns.delete(dialogId);
+  };
 
   const server = http.createServer(async (req, res) => {
     setCorsHeaders(req, res);
@@ -138,8 +181,8 @@ export async function startBridgeServer(opts?: {
       sendJson(res, 200, {
         ok: true,
         service: 'pin-agent-bridge',
-        version: '0.4.2',
-        inFlightStreams
+        version: BRIDGE_VERSION,
+        inFlightStreams: countInFlightStreams()
       });
       return;
     }
@@ -158,10 +201,11 @@ export async function startBridgeServer(opts?: {
       if (req.method === 'GET' && url.pathname === '/api/config') {
         const config = await loadConfig();
         const detectedAgents = await detectInstalledAgents(config.agents);
-        // Pre-warm lightweight distiller worker as soon as Side Panel connects!
         void prewarmDistillerSession(config, config.defaultAgentId);
+        void getModelCatalogForAgent(config, config.defaultAgentId).catch(() => {});
         sendJson(res, 200, {
           ok: true,
+          bridgeVersion: BRIDGE_VERSION,
           configPath: getConfigPath(),
           config,
           detectedAgents
@@ -176,7 +220,7 @@ export async function startBridgeServer(opts?: {
         const next: PinAgentConfig = {
           ...current,
           ...incoming,
-          host: '127.0.0.1', // Always enforce loopback binding for security
+          host: '127.0.0.1',
           proxy: {
             ...current.proxy,
             ...(incoming.proxy || {})
@@ -188,6 +232,97 @@ export async function startBridgeServer(opts?: {
         await saveConfig(next);
         const detectedAgents = await detectInstalledAgents(next.agents);
         sendJson(res, 200, { ok: true, config: next, detectedAgents });
+        return;
+      }
+
+      // GET /api/models?agentId=agy&refresh=0|1&proxyOverride=auto
+      if (req.method === 'GET' && url.pathname === '/api/models') {
+        const config = await loadConfig();
+        const agentId = url.searchParams.get('agentId') || config.defaultAgentId;
+        const forceRefresh = url.searchParams.get('refresh') === '1';
+        const proxyOverride = (url.searchParams.get('proxyOverride') || undefined) as
+          | AgentProxyMode
+          | undefined;
+        const catalog = await getModelCatalogForAgent(config, agentId, {
+          forceRefresh,
+          proxyOverride
+        });
+        sendJson(res, 200, { ok: true, catalog });
+        return;
+      }
+
+      // POST /api/fs/pick-directory (opens native macOS Finder / OS directory picker)
+      if (req.method === 'POST' && url.pathname === '/api/fs/pick-directory') {
+        req.socket.setTimeout(0);
+        const body = await readJsonBody<{
+          prompt?: string;
+          defaultPath?: string;
+          htmlFilePath?: string;
+          registerWorkspace?: boolean;
+          ideScheme?: IdeScheme;
+        }>(req);
+
+        const config = await loadConfig();
+        const fallbackDefault =
+          body.defaultPath ||
+          resolveHtmlFileDir(body.htmlFilePath) ||
+          config.workspaces[0]?.path;
+
+        const picked = await pickDirectoryNative({
+          prompt: body.prompt,
+          defaultPath: fallbackDefault
+        });
+
+        if (picked.cancelled || !picked.path) {
+          sendJson(res, 200, { ok: true, cancelled: true });
+          return;
+        }
+
+        if (body.registerWorkspace === false) {
+          sendJson(res, 200, { ok: true, cancelled: false, path: picked.path });
+          return;
+        }
+
+        const reg = registerWorkspaceDirectory(config, picked.path, body.ideScheme);
+        await saveConfig(reg.config);
+        sendJson(res, 200, {
+          ok: true,
+          cancelled: false,
+          path: picked.path,
+          created: reg.created,
+          workspace: reg.workspace,
+          config: reg.config
+        });
+        return;
+      }
+
+      // GET /api/sessions (lists historical CLI conversations in current working directory for --resume)
+      if (req.method === 'GET' && url.pathname === '/api/sessions') {
+        const config = await loadConfig();
+        const agentId = url.searchParams.get('agentId') || config.defaultAgentId;
+        const workspaceAlias = url.searchParams.get('workspaceAlias') || undefined;
+        const htmlFilePath = url.searchParams.get('htmlFilePath') || undefined;
+        const includeAllDirs = url.searchParams.get('includeAllDirs') === '1';
+        const limit = Number(url.searchParams.get('limit') || '35') || 35;
+
+        const listing = await listHistoricalCliSessions(config, {
+          agentId,
+          workspaceAlias,
+          htmlFilePath,
+          includeAllDirs,
+          limit
+        });
+        sendJson(res, 200, { ok: true, ...listing });
+        return;
+      }
+
+      // GET /api/sessions/messages (loads full past Q&A turns when user selects a CLI conversation to resume)
+      if (req.method === 'GET' && url.pathname === '/api/sessions/messages') {
+        const config = await loadConfig();
+        const agentId = url.searchParams.get('agentId') || config.defaultAgentId;
+        const sessionId = url.searchParams.get('sessionId') || '';
+        const turns = await loadHistoricalCliSessionMessages(config, agentId, sessionId);
+        sendJson(res, 200, { ok: true, turns });
         return;
       }
 
@@ -293,15 +428,83 @@ export async function startBridgeServer(opts?: {
         return;
       }
 
-      // POST /api/chat/close (gracefully terminates a persistent CLI worker when user clicks New Chat or switches CLI)
+      // POST /api/chat/abort (explicitly stops an in-flight turn when user clicks Stop button)
+      if (req.method === 'POST' && url.pathname === '/api/chat/abort') {
+        const body = await readJsonBody<{ dialogId?: string }>(req);
+        const turn = body.dialogId ? managedTurns.get(body.dialogId) : undefined;
+        let aborted = false;
+        if (turn && !turn.finished) {
+          turn.abortController.abort();
+          aborted = true;
+        }
+        sendJson(res, 200, { ok: true, aborted });
+        return;
+      }
+
+      // POST /api/chat/close (gracefully terminates a persistent CLI worker when user explicitly clicks New Chat or switches CLI)
       if (req.method === 'POST' && url.pathname === '/api/chat/close') {
         const body = await readJsonBody<{ dialogId?: string }>(req);
+        if (body.dialogId) {
+          const turn = managedTurns.get(body.dialogId);
+          if (turn && !turn.finished) {
+            turn.abortController.abort();
+          }
+          cleanupManagedTurn(body.dialogId);
+        }
         const closed = body.dialogId ? closePersistentDialogSession(body.dialogId) : false;
         sendJson(res, 200, { ok: true, closed, activeSessions: getActivePersistentSessionsInfo() });
         return;
       }
 
-      // POST /api/chat/stream (SSE — up to 36MB body to allow multiple Retina PNG screenshots)
+      // GET /api/chat/attach?dialogId=<id> (re-attaches Side Panel after collapse/reopen and replays buffered + live SSE events!)
+      if (req.method === 'GET' && url.pathname === '/api/chat/attach') {
+        const dialogId = url.searchParams.get('dialogId') || '';
+        const turn = dialogId ? managedTurns.get(dialogId) : undefined;
+        if (!turn) {
+          sendJson(res, 200, { ok: true, active: false });
+          return;
+        }
+
+        req.socket.setTimeout(0);
+        req.socket.setNoDelay(true);
+        req.socket.setKeepAlive(true, 15_000);
+
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no'
+        });
+        res.flushHeaders?.();
+
+        // Replay buffered events captured so far (including while Side Panel was closed!)
+        for (const ev of turn.events) {
+          if (!res.writableEnded) {
+            res.write(`data: ${JSON.stringify(ev)}\n\n`);
+          }
+        }
+
+        if (turn.finished) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+
+        const subscriber = (ev: ChatStreamEvent) => {
+          if (!res.writableEnded) {
+            res.write(`data: ${JSON.stringify(ev)}\n\n`);
+            if (ev.type === 'done') {
+              res.end();
+            }
+          }
+        };
+        turn.subscribers.add(subscriber);
+        res.on('close', () => {
+          turn.subscribers.delete(subscriber);
+        });
+        return;
+      }
+
+      // POST /api/chat/stream (SSE — decoupled from HTTP socket close when dialogId is set so collapsing Side Panel never interrupts generation!)
       if (req.method === 'POST' && url.pathname === '/api/chat/stream') {
         const body = await readJsonBody<ChatTurnRequest>(req, 36 * 1024 * 1024);
         const config = await loadConfig();
@@ -318,7 +521,118 @@ export async function startBridgeServer(opts?: {
         });
         res.flushHeaders?.();
 
-        inFlightStreams += 1;
+        if (body.dialogId) {
+          const dialogId = body.dialogId;
+          const prevTurn = managedTurns.get(dialogId);
+          if (prevTurn) {
+            if (!prevTurn.finished) prevTurn.abortController.abort();
+            cleanupManagedTurn(dialogId);
+          }
+
+          const ac = new AbortController();
+          const startedAt = Date.now();
+          const managed: ManagedBackgroundTurn = {
+            dialogId,
+            agentId: body.agentId,
+            startedAt,
+            finished: false,
+            events: [],
+            rawCount: 0,
+            subscribers: new Set(),
+            abortController: ac,
+            heartbeatTimer: setInterval(() => {}, 2000)
+          };
+
+          const broadcast = (ev: ChatStreamEvent) => {
+            if (ev.type === 'heartbeat') {
+              // Update latest elapsed time without bloating replay buffer
+              const lastIdx = managed.events.length - 1;
+              if (lastIdx >= 0 && managed.events[lastIdx].type === 'heartbeat') {
+                managed.events[lastIdx] = ev;
+              } else {
+                managed.events.push(ev);
+              }
+            } else if (ev.type === 'delta') {
+              const lastIdx = managed.events.length - 1;
+              const prev = lastIdx >= 0 ? managed.events[lastIdx] : null;
+              if (prev && prev.type === 'delta') {
+                managed.events[lastIdx] = { type: 'delta', text: prev.text + ev.text };
+              } else {
+                managed.events.push(ev);
+              }
+            } else if (ev.type === 'raw') {
+              managed.rawCount += 1;
+              if (managed.rawCount <= 250) {
+                managed.events.push(ev);
+              }
+            } else {
+              managed.events.push(ev);
+            }
+
+            for (const sub of Array.from(managed.subscribers)) {
+              sub(ev);
+            }
+          };
+
+          clearInterval(managed.heartbeatTimer);
+          managed.heartbeatTimer = setInterval(() => {
+            broadcast({
+              type: 'heartbeat',
+              elapsedSec: Math.round((Date.now() - startedAt) / 1000)
+            });
+          }, 2000);
+
+          const clientSubscriber = (ev: ChatStreamEvent) => {
+            if (!res.writableEnded) {
+              res.write(`data: ${JSON.stringify(ev)}\n\n`);
+            }
+          };
+          managed.subscribers.add(clientSubscriber);
+          res.on('close', () => {
+            // Only detach SSE viewer! Background CLI generation continues safely if user collapsed Side Panel!
+            managed.subscribers.delete(clientSubscriber);
+          });
+
+          managedTurns.set(dialogId, managed);
+
+          let emittedError = false;
+          try {
+            await runAgentChatStream(
+              config,
+              body,
+              (ev) => {
+                if (ev.type === 'error') emittedError = true;
+                broadcast(ev);
+              },
+              ac.signal
+            );
+            void prewarmDistillerSession(config, body.agentId, body.proxyOverride);
+          } catch (err: any) {
+            if (!emittedError) {
+              broadcast({ type: 'error', message: err?.message || String(err) });
+            }
+          } finally {
+            clearInterval(managed.heartbeatTimer);
+            managed.finished = true;
+            // Ensure a terminal `done` event exists in buffer so late re-attachers finalize cleanly
+            if (!managed.events.some((e) => e.type === 'done')) {
+              broadcast({ type: 'done', fullText: '' });
+            }
+            managed.cleanupTimer = setTimeout(
+              () => cleanupManagedTurn(dialogId),
+              COMPLETED_TURN_RETAIN_MS
+            );
+            managed.cleanupTimer.unref?.();
+            for (const sub of Array.from(managed.subscribers)) {
+              managed.subscribers.delete(sub);
+            }
+            if (!res.writableEnded) res.end();
+          }
+          return;
+        }
+
+        // Legacy stateless stream (when no dialogId is supplied)
+        directInFlightStreams += 1;
         const ac = new AbortController();
         res.on('close', () => {
           if (!res.writableEnded) ac.abort();
@@ -326,14 +640,13 @@ export async function startBridgeServer(opts?: {
 
         let emittedError = false;
         const startedAt = Date.now();
-        const writeEvent = (ev: any) => {
+        const writeEvent = (ev: ChatStreamEvent) => {
           if (ev?.type === 'error') emittedError = true;
           if (!res.writableEnded) {
             res.write(`data: ${JSON.stringify(ev)}\n\n`);
           }
         };
 
-        // Emit SSE heartbeat every 2s so UI displays live elapsed thinking time and connections never idle-timeout
         const heartbeatTimer = setInterval(() => {
           writeEvent({
             type: 'heartbeat',
@@ -343,14 +656,13 @@ export async function startBridgeServer(opts?: {
 
         try {
           await runAgentChatStream(config, body, writeEvent, ac.signal);
-          // Background pre-warm the low-effort distiller worker so clicking "提炼钉入段落" seconds later has 0ms cold-start!
           void prewarmDistillerSession(config, body.agentId, body.proxyOverride);
         } catch (err: any) {
           if (!emittedError) {
             writeEvent({ type: 'error', message: err?.message || String(err) });
           }
         } finally {
-          inFlightStreams = Math.max(0, inFlightStreams - 1);
+          directInFlightStreams = Math.max(0, directInFlightStreams - 1);
           clearInterval(heartbeatTimer);
           if (!res.writableEnded) res.end();
         }
@@ -392,11 +704,11 @@ export async function startBridgeServer(opts?: {
         sendJson(res, 200, {
           ok: true,
           timestamp: new Date().toISOString(),
-          bridgeVersion: '0.4.2',
+          bridgeVersion: BRIDGE_VERSION,
           platform: process.platform,
           arch: process.arch,
           nodeVersion: process.version,
-          inFlightStreams,
+          inFlightStreams: countInFlightStreams(),
           activePersistentSessions: getActivePersistentSessionsInfo(),
           sanitizedConfig: {
             defaultAgentId: config.defaultAgentId,
@@ -416,6 +728,7 @@ export async function startBridgeServer(opts?: {
               proxyMode: a.proxyMode,
               readOnlyDefault: a.readOnlyDefault,
               model: a.model || '',
+              effort: a.effort || '',
               customEnvKeys: Object.keys(a.env || {})
             })),
             workspaceAliases: config.workspaces.map((w) => ({
@@ -549,6 +862,11 @@ export async function startBridgeServer(opts?: {
     token,
     close: () =>
       new Promise<void>((resolve, reject) => {
+        for (const id of Array.from(managedTurns.keys())) {
+          const t = managedTurns.get(id);
+          t?.abortController.abort();
+          cleanupManagedTurn(id);
+        }
         closeAllPersistentSessions();
         server.close((err) => (err ? reject(err) : resolve()));
       })

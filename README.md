@@ -17,6 +17,11 @@ When reading local `.html` technical books, offline documentation, arXiv HTML pa
   2. **Universal DOM & SVG Block Picker**: Hover to pick any paragraph, table, or individual `<rect>`/`<text>` node inside inline `<svg>` diagrams, with `↑` / `↓` arrow keys to zoom hierarchy levels.
   3. **In-Page Region Screenshot Crop**: Drag a selection rectangle over complex charts, tables, or formulas to capture crisp Retina screenshots directly into the chat composer.
   4. **Clipboard Paste (`⌘V` / `Ctrl+V`), Drag-and-Drop & Image Upload**: Paste system screenshots straight into the dialog and inspect them in one persistent multi-turn CLI process.
+  5. **1-Click Excerpt Jump & Spotlight**: Click any captured quote chip (in the composer or on any historical chat bubble) to smoothly scroll back to that exact paragraph or `<svg>` diagram node in the original HTML page with an animated spotlight pulse (auto-expanding collapsed `<details>` blocks).
+- **🧠 Live CLI Model & Thinking Effort Pickers + Native Finder Workdir + Session `--resume`**:
+  - **Dynamic Model & Effort Dropdowns**: Auto-discovers models & reasoning efforts (`Low` / `Medium` / `High` / `XHigh` / `Max`) supported by your local terminal CLIs (`agy models`, `~/.claude/settings.json`, `codex`, `opencode`, `gemini`). Switching model or effort mid-chat seamlessly preserves your active `sessionId`.
+  - **Native Finder Working Directory Picker**: Click **`📂 Pick Working Directory in Finder...`** (or **`📄 Current HTML Directory`**) right from the Side Panel or Settings UI to switch workspaces without copy-pasting paths.
+  - **Workspace-Scoped CLI History `--resume` & Background Stream Survival**: Browse, search, and resume past terminal or PinAgent conversations (`agy`, `Claude Code`, `Codex`) in your active working directory—rehydrating previous Q&A messages so you never have to cold-start a new context. Collapsing/closing the Chrome Side Panel keeps active streams running in the background and seamlessly re-attaches when reopened.
 - **🤖 Universal Multi-CLI Agent Adapter**: Out-of-the-box support for **Antigravity (`agy`)**, **Claude Code (`claude` / `cc`)**, **OpenCode (`opencode`)**, **Gemini CLI (`gemini`)**, **OpenAI Codex (`codex`)**, plus any custom CLI command template.
 - **🌐 Visual On-Demand Proxy Isolation**:
   - Configure HTTP/SOCKS5 proxy URLs or shell pre-hooks (e.g., `proxy_on`) directly inside the Extension Settings UI—no terminal config editing required.
@@ -100,7 +105,35 @@ pnpm start:bridge
 ```bash
 bash scripts/install-skill.sh
 ```
-Links `html-sticky-note` into `~/.agents/skills/` and `~/.claude/skills/` so you can also ask `agy` or `claude` directly from your terminal to pin structured sticky notes into any local HTML file.
+Installs `html-sticky-note` into `~/.agents/skills/` and `~/.claude/skills/` so you can also ask `agy` or `claude` directly from your terminal to pin structured sticky notes into any local HTML file.
+
+---
+
+## 🔄 Updating PinAgent to the Latest Version
+
+Upgrading preserves 100% of your local `~/.pin-agent/config.json` (proxy settings & workspace aliases) and all existing HTML sticky notes.
+
+### Option A: One-Prompt AI Agent Upgrade
+
+Paste this into `agy`, `Claude Code`, or `OpenCode`:
+
+```text
+Update my local PinAgent installation to the latest GitHub main branch: run git pull --ff-only origin main && pnpm install && pnpm build, perform a zero-drop service restart (node packages/bridge/dist/cli.js service restart), and verify service status.
+```
+Then open `chrome://extensions` and click the **🔄 Reload** icon on **PinAgent**.
+
+### Option B: 1-Command CLI Upgrade (Git Clone Users)
+
+```bash
+cd /path/to/pin-agent
+pnpm update:self
+# Equivalent to: bash scripts/update.sh
+```
+*(Pulls latest `origin/main`, runs `pnpm install && pnpm build`, syncs the cross-CLI skill, and performs a zero-drop restart of the macOS `LaunchAgent` Bridge service if installed; if running in the foreground, press `Ctrl+C` and re-run `pnpm start:bridge`.)*
+
+Finally, reload the Chrome Extension UI:
+1. Open `chrome://extensions` in Chrome.
+2. Click the **🔄 Reload** icon on the **PinAgent** card (if you installed from a [GitHub Releases](https://github.com/little-carrrot-errr/pin-agent/releases) `.zip`, extract the latest `pin-agent-chrome-extension-v0.5.0.zip` over your folder first, then click **🔄 Reload**).
 
 ---
 

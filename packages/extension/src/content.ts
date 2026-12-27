@@ -278,6 +278,36 @@ interface PickCandidate {
         border-radius: 4px;
         white-space: nowrap;
       }
+      .locate-spotlight {
+        position: fixed;
+        z-index: 2147483639;
+        pointer-events: none;
+        display: none;
+        border: 2px solid #f59e0b;
+        background: rgba(250, 204, 21, 0.22);
+        border-radius: 7px;
+        box-shadow: 0 0 0 5px rgba(245, 158, 11, 0.18), 0 10px 28px rgba(217, 119, 6, 0.26);
+        animation: paSpotlightPulse 2.2s ease-out forwards;
+      }
+      .locate-badge {
+        position: absolute;
+        top: -22px;
+        left: -2px;
+        background: #d97706;
+        color: #ffffff;
+        font-size: 10.5px;
+        font-weight: 650;
+        padding: 1px 7px;
+        border-radius: 4px 4px 4px 0;
+        white-space: nowrap;
+        box-shadow: 0 2px 6px rgba(180, 83, 9, 0.32);
+      }
+      @keyframes paSpotlightPulse {
+        0% { opacity: 0; transform: scale(0.985); }
+        14% { opacity: 1; transform: scale(1.01); }
+        55% { opacity: 1; transform: scale(1); }
+        100% { opacity: 0; transform: scale(1); }
+      }
     </style>
     <button id="selPopover" class="popover" type="button">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -297,6 +327,7 @@ interface PickCandidate {
       <span>✂️ 按住鼠标拖拽框选网页区域截图 · <kbd>ESC</kbd> 退出</span>
       <button id="btnCancelCrop" type="button">取消</button>
     </div>
+    <div id="locateSpotlight" class="locate-spotlight"><span class="locate-badge">📍 原文定位</span></div>
     <div id="toast" class="toast"></div>
   `;
 
@@ -310,6 +341,7 @@ interface PickCandidate {
   const cropSize = shadow.getElementById('cropSize') as HTMLSpanElement;
   const cropHud = shadow.getElementById('cropHud') as HTMLDivElement;
   const btnCancelCrop = shadow.getElementById('btnCancelCrop') as HTMLButtonElement;
+  const locateSpotlight = shadow.getElementById('locateSpotlight') as HTMLDivElement;
   const toastEl = shadow.getElementById('toast') as HTMLDivElement;
 
   function showToast(msg: string): void {
@@ -1157,6 +1189,16 @@ interface PickCandidate {
       return false;
     }
 
+    if (msg?.type === 'pin-agent:scroll-to-anchor') {
+      const result = scrollToAndHighlightAnchor({
+        anchor: msg.anchor as TextQuoteAnchor | undefined,
+        noteId: typeof msg.noteId === 'string' ? msg.noteId : undefined,
+        sectionHeading: typeof msg.sectionHeading === 'string' ? msg.sectionHeading : undefined
+      });
+      sendResponse({ ok: true, ...result });
+      return false;
+    }
+
     if (msg?.type === 'pin-agent:hot-mount-note') {
       const note = msg.note as StickyNotePayload;
       const mode = (msg.mode as 'insert' | 'update') || 'insert';
@@ -1232,5 +1274,300 @@ interface PickCandidate {
     if (typeof (window as any).__PIN_AGENT_REFRESH__ === 'function') {
       (window as any).__PIN_AGENT_REFRESH__();
     }
+  }
+
+  let spotlightTimer: number | null = null;
+  let spotlightRaf: number | null = null;
+
+  function flashSpotlightOnTarget(getRect: () => DOMRect | null): void {
+    if (spotlightTimer !== null) {
+      clearTimeout(spotlightTimer);
+      spotlightTimer = null;
+    }
+    if (spotlightRaf !== null) {
+      cancelAnimationFrame(spotlightRaf);
+      spotlightRaf = null;
+    }
+
+    locateSpotlight.style.display = 'none';
+    void locateSpotlight.offsetWidth;
+
+    const started = performance.now();
+    const syncPos = () => {
+      const r = getRect();
+      if (r && (r.width > 0 || r.height > 0)) {
+        locateSpotlight.style.top = `${r.top - 5}px`;
+        locateSpotlight.style.left = `${r.left - 6}px`;
+        locateSpotlight.style.width = `${Math.max(24, r.width + 12)}px`;
+        locateSpotlight.style.height = `${Math.max(20, r.height + 10)}px`;
+        if (locateSpotlight.style.display !== 'block') {
+          locateSpotlight.style.display = 'block';
+        }
+      }
+      if (performance.now() - started < 2250 && !signal.aborted) {
+        spotlightRaf = requestAnimationFrame(syncPos);
+      }
+    };
+    spotlightRaf = requestAnimationFrame(syncPos);
+
+    spotlightTimer = window.setTimeout(() => {
+      if (spotlightRaf !== null) {
+        cancelAnimationFrame(spotlightRaf);
+        spotlightRaf = null;
+      }
+      locateSpotlight.style.display = 'none';
+      spotlightTimer = null;
+    }, 2300);
+  }
+
+  function revealCollapsedAncestors(node: Node): void {
+    let cur: Element | null =
+      node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (cur.tagName.toLowerCase() === 'details' && !(cur as HTMLDetailsElement).open) {
+        (cur as HTMLDetailsElement).open = true;
+      }
+      cur = cur.parentElement;
+    }
+  }
+
+  function suffixOverlap(actual: string, expected: string): number {
+    let score = 0;
+    const len = Math.min(actual.length, expected.length);
+    for (let i = 1; i <= len; i++) {
+      if (actual[actual.length - i] === expected[expected.length - i]) score++;
+      else break;
+    }
+    return score;
+  }
+
+  function prefixOverlap(actual: string, expected: string): number {
+    let score = 0;
+    const len = Math.min(actual.length, expected.length);
+    for (let i = 0; i < len; i++) {
+      if (actual[i] === expected[i]) score++;
+      else break;
+    }
+    return score;
+  }
+
+  function scrollToAndHighlightAnchor(opts: {
+    anchor?: TextQuoteAnchor;
+    noteId?: string;
+    sectionHeading?: string;
+  }): { matched: boolean; tier: 'note' | 'text' | 'heading' | 'none' } {
+    // Tier 1: Explicit sticky note ID
+    if (opts.noteId) {
+      const mark = document.querySelector(
+        `mark.pa-highlight[data-note="${CSS.escape(opts.noteId)}"]`
+      ) as HTMLElement | null;
+      const refBtn = document.querySelector(
+        `button[data-note="${CSS.escape(opts.noteId)}"]`
+      ) as HTMLElement | null;
+      const card = document.getElementById(opts.noteId);
+      const target = mark || refBtn || card;
+      if (target) {
+        revealCollapsedAncestors(target);
+        if (card && card.hidden && target === card) {
+          card.hidden = false;
+        }
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        if (mark) {
+          mark.classList.remove('pa-flash');
+          void mark.offsetWidth;
+          mark.classList.add('pa-flash');
+        }
+        flashSpotlightOnTarget(() => target.getBoundingClientRect());
+        return { matched: true, tier: 'note' };
+      }
+    }
+
+    // Tier 2: Live DOM + Inline SVG Visible-Text Projection with Prefix/Suffix Disambiguation
+    const rawExact = (opts.anchor?.exact || '').replace(/\s+/g, ' ').trim();
+    if (rawExact) {
+      const chars: string[] = [];
+      const nodeRefs: { node: Text; startOffset: number; endOffset: number }[] = [];
+
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let prevParent: Element | null = null;
+      let tNode: Node | null;
+
+      while ((tNode = walker.nextNode())) {
+        const textNode = tNode as Text;
+        const parent = textNode.parentElement;
+        if (!parent) continue;
+        const tag = parent.tagName.toLowerCase();
+        if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'defs') continue;
+        if (
+          parent.closest(
+            '#pin-agent-dock, #pin-agent-ext-host, .pa-sticky-note, .sticky-note, .pa-note-ref, .note-ref'
+          )
+        ) {
+          continue;
+        }
+
+        const val = textNode.nodeValue || '';
+        if (!val) continue;
+
+        // Insert virtual whitespace between distinct SVG <text> / table cells so glued text nodes match cleanly
+        if (
+          prevParent &&
+          prevParent !== parent &&
+          chars.length > 0 &&
+          chars[chars.length - 1] !== ' ' &&
+          !/^\s/.test(val) &&
+          (parent instanceof SVGElement ||
+            /^(td|th|li|p|div|h[1-6]|dt|dd)$/i.test(tag))
+        ) {
+          const lastRef = nodeRefs[nodeRefs.length - 1];
+          chars.push(' ');
+          nodeRefs.push(lastRef);
+        }
+        prevParent = parent;
+
+        for (let i = 0; i < val.length; i++) {
+          const ch = val[i];
+          if (/\s/.test(ch)) {
+            if (chars.length > 0 && chars[chars.length - 1] === ' ') {
+              nodeRefs[nodeRefs.length - 1] = {
+                node: nodeRefs[nodeRefs.length - 1].node,
+                startOffset: nodeRefs[nodeRefs.length - 1].startOffset,
+                endOffset: textNode === nodeRefs[nodeRefs.length - 1].node ? i + 1 : nodeRefs[nodeRefs.length - 1].endOffset
+              };
+              continue;
+            }
+            chars.push(' ');
+            nodeRefs.push({ node: textNode, startOffset: i, endOffset: i + 1 });
+          } else {
+            chars.push(ch);
+            nodeRefs.push({ node: textNode, startOffset: i, endOffset: i + 1 });
+          }
+        }
+      }
+
+      const fullText = chars.join('');
+      const needles = Array.from(
+        new Set(
+          [
+            rawExact,
+            rawExact.split(' — ')[0]?.trim(),
+            rawExact.slice(0, 72).trim(),
+            rawExact.slice(0, 32).trim()
+          ].filter((s): s is string => Boolean(s && s.length >= 2))
+        )
+      );
+
+      for (const needle of needles) {
+        const hitIndices: number[] = [];
+        let pos = 0;
+        while (pos <= fullText.length - needle.length) {
+          const idx = fullText.indexOf(needle, pos);
+          if (idx < 0) break;
+          hitIndices.push(idx);
+          pos = idx + 1;
+        }
+
+        if (hitIndices.length > 0) {
+          const wantPre = (opts.anchor?.prefix || '').replace(/\s+/g, ' ').trim();
+          const wantSuf = (opts.anchor?.suffix || '').replace(/\s+/g, ' ').trim();
+          let bestIdx = hitIndices[0];
+          let bestScore = -1;
+
+          for (const idx of hitIndices) {
+            let score = 0;
+            if (wantPre) {
+              const actualPre = fullText.slice(Math.max(0, idx - wantPre.length - 8), idx);
+              score += suffixOverlap(actualPre.trimEnd(), wantPre);
+            }
+            if (wantSuf) {
+              const endPos = idx + needle.length;
+              const actualSuf = fullText.slice(endPos, endPos + wantSuf.length + 8);
+              score += prefixOverlap(actualSuf.trimStart(), wantSuf);
+            }
+            if (opts.sectionHeading) {
+              const refEl = nodeRefs[idx]?.node.parentElement;
+              if (refEl && findNearestHeading(refEl) === opts.sectionHeading) {
+                score += 20;
+              }
+            }
+            if (score > bestScore) {
+              bestScore = score;
+              bestIdx = idx;
+            }
+          }
+
+          const startRef = nodeRefs[bestIdx];
+          const endRef = nodeRefs[bestIdx + needle.length - 1];
+          if (startRef && endRef) {
+            revealCollapsedAncestors(startRef.node);
+            const range = document.createRange();
+            try {
+              range.setStart(startRef.node, startRef.startOffset);
+              range.setEnd(endRef.node, endRef.endOffset);
+            } catch {
+              range.selectNodeContents(startRef.node);
+            }
+
+            const startEl = startRef.node.parentElement || document.body;
+            const svgRoot = startEl.closest('svg');
+            if (svgRoot) {
+              // Check if a small visual <rect> encloses this SVG text node so spotlight frames the whole diagram node box!
+              const tb = startEl.getBoundingClientRect();
+              const cx = tb.left + tb.width / 2;
+              const cy = tb.top + tb.height / 2;
+              const svgBox = svgRoot.getBoundingClientRect();
+              let bestRect: Element = startEl;
+              let bestArea = Infinity;
+              for (const rEl of Array.from(svgRoot.querySelectorAll('rect'))) {
+                const rb = rEl.getBoundingClientRect();
+                if (rb.width < 32 || rb.height < 16) continue;
+                if (rb.width * rb.height > svgBox.width * svgBox.height * 0.82) continue;
+                if (cx >= rb.left - 4 && cx <= rb.right + 4 && cy >= rb.top - 4 && cy <= rb.bottom + 4) {
+                  const area = rb.width * rb.height;
+                  if (area < bestArea) {
+                    bestArea = area;
+                    bestRect = rEl;
+                  }
+                }
+              }
+              pendingRange = null;
+              pendingHtmlMountTarget =
+                svgRoot.closest('.diagram-box, figure, .card, div') || svgRoot.parentElement;
+              bestRect.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+              flashSpotlightOnTarget(() => bestRect.getBoundingClientRect());
+              return { matched: true, tier: 'text' };
+            }
+
+            pendingRange = range.cloneRange();
+            pendingHtmlMountTarget =
+              startEl.closest('li, p, .qa-layer, .pillar-best, blockquote, td, section, article') ||
+              startEl;
+            startEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            flashSpotlightOnTarget(() => range.getBoundingClientRect());
+            return { matched: true, tier: 'text' };
+          }
+        }
+      }
+    }
+
+    // Tier 3: Fallback to Section Heading
+    const headingNeedle = (opts.sectionHeading || '').replace(/\s+/g, ' ').trim();
+    if (headingNeedle) {
+      const headings = Array.from(
+        document.querySelectorAll('h1, h2, h3, h4, .diagram-badge, summary')
+      );
+      const hit = headings.find((h) =>
+        (h.textContent || '').replace(/\s+/g, ' ').includes(headingNeedle.slice(0, 24))
+      );
+      if (hit) {
+        revealCollapsedAncestors(hit);
+        hit.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        flashSpotlightOnTarget(() => hit.getBoundingClientRect());
+        return { matched: true, tier: 'heading' };
+      }
+    }
+
+    showToast('未在当前页面找到该引用片段（可能已被编辑或处于其他页面）');
+    return { matched: false, tier: 'none' };
   }
 })();

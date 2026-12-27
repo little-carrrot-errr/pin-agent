@@ -21,7 +21,13 @@
 1. **Chrome 原生并排侧栏（`chrome.sidePanel`）+ 四种上下文输入方式**
    - 原生浏览器分栏布局（左侧本地 HTML 自动窄屏重排、绝不遮挡正文），支持亮色 / 暗色主题与「对话 | CLI 日志」双视图。
    - **四种输入方式自由组合**：① **划词即问**（悬浮毛玻璃胶囊 + 右键菜单）；② **全能 DOM / SVG 节点点选器**（支持平铺 `<rect>`+`<text>` 的内联 SVG 图表内部单框拾取，按 `↑` / `↓` 实时缩放选区层级）；③ **网页区域框选截图**（直接在左侧页面拖拽框选图表/表格/公式高清截图）；④ **`⌘V / Ctrl+V` 剪贴板粘贴截图、拖拽与上传图片**。
-2. **兼容任意主流终端 CLI Agent**
+   - **引用片段一键回跳原 HTML 聚光灯定位**：输入框上方的待发送引用胶囊以及历史对话气泡中的引用条，均支持**单击直接平滑滚动回原 HTML 对应段落 / `<svg>` 图表节点并触发高亮聚光灯定位**（若目标位于折叠的 `<details>` 内会自动展开；若原标签页已关闭会自动重新打开）。
+2. **终端模型 & 思考强度实时下拉切换 + 原生 Finder 选工作目录 + Resume 历史对话**
+   - **动态同步终端可用模型与思考强度**：自动探测并缓存 `agy models`、`~/.claude/settings.json`、`codex`、`opencode`、`gemini` 支持的模型家族与思考强度（`Low / Medium / High / XHigh / Max`），侧边栏底部胶囊随时下拉切换；对话中途切换模型或思考强度时自动携带 `sessionId` 无损续接上下文。
+   - **一键唤起 macOS Finder 选择工作目录**：无需手动复制路径，在侧边栏「工作目录」下拉菜单或设置页点击 **`📂 唤起 Finder 选择工作目录...`**（或一键选择 **`📄 当前 HTML 文件所在目录`**），即可切换 CLI 工作目录并自动生成隐私安全别名。
+   - **按工作目录 Resume 历史 CLI 对话（告别每次重开空白上下文）**：点击侧边栏顶部 **`🕘 历史会话`**，自动检索当前工作目录（及其父子关联目录）下 `agy`、`Claude Code`、`Codex` 等终端或侧边栏产生过的历史会话，支持关键词实时搜索；选中即可还原历史问答记录并无缝 `--resume` 共享原会话完整上下文！
+   - **收起侧边栏后台不断流**：提问后即使随手收起或关闭右侧边栏全屏阅读，后台守护桥仍会持续完成 CLI 流式推理与落盘；再次展开侧边栏即刻自动重连并完整回放/续传对话内容。
+3. **兼容任意主流终端 CLI Agent**
    - 开箱内置 **`Antigravity (agy)`**、**`Claude Code (claude / cc)`**、**`OpenCode (opencode)`**、**`Gemini CLI (gemini)`**、**`OpenAI Codex (codex)`** 适配器，并支持在设置页添加任意自定义 CLI 命令模板。
 3. **可视化按需 Proxy 中心（Per-CLI 进程级隔离 + 跨电脑自适应）**
    - 无需改 `.zshrc`，所有人在插件 **⚙️ 设置页**即可直接配置标准 `HTTP / SOCKS5` 代理 URL（跨 Mac / Win / Linux 通用）或 Shell 前置钩子（如 `proxy_on`，自动做存在性防呆检测，换到没配该函数的电脑自动跳过不报错）。
@@ -77,7 +83,7 @@ pnpm start:bridge
 ### 第二步：在 Chrome 加载插件
 
 1. 打开 Chrome 地址栏输入 `chrome://extensions`，开启右上角 **「开发者模式」**；
-2. 点击 **「加载已解压的扩展程序」**，选择本仓库下的 `packages/extension/dist` 目录（或直接前往 [GitHub Releases](https://github.com/little-carrrot-errr/pin-agent/releases) 下载最新 `pin-agent-chrome-extension-v0.4.2.zip` 解压后加载）；
+2. 点击 **「加载已解压的扩展程序」**，选择本仓库下的 `packages/extension/dist` 目录（或直接前往 [GitHub Releases](https://github.com/little-carrrot-errr/pin-agent/releases) 下载最新 `pin-agent-chrome-extension-v0.5.0.zip` 解压后加载）；
 3. 点击 PinAgent 卡片的 **「详情」**，打开 **「允许访问文件网址 (Allow access to file URLs)」** 开关（Chrome 访问本地 `file://` HTML 必需）。
 
 ### 第三步：可视化配置代理与本地代码仓库
@@ -92,7 +98,56 @@ pnpm start:bridge
 ```bash
 bash scripts/install-skill.sh
 ```
-将 `html-sticky-note` Skill 自动软链到 `~/.agents/skills/` 与 `~/.claude/skills/`，让你在终端直接使用 `agy` 或 `claude` 时也能按同一套自包含便签规范往 HTML 里种便签。
+将 `html-sticky-note` Skill 自动安装到 `~/.agents/skills/` 与 `~/.claude/skills/`，让你在终端直接使用 `agy` 或 `claude` 时也能按同一套自包含便签规范往 HTML 里种便签。
+
+---
+
+## 🔄 如何更新到最新版本（升级指引）
+
+升级过程中，你本机的 `~/.pin-agent/config.json`（代理配置、工作目录别名）以及所有 HTML 文件中已钉入的便签均 **100% 原样保留、不受影响**。
+
+### 方式一：一句话交给你的 AI Agent 自动升级（最省心）
+
+直接在终端对你的 `agy` / `Claude Code` / `OpenCode` 发送：
+
+```text
+帮我将本地的 PinAgent 升级到 GitHub 最新版本：进入我的 pin-agent 仓库执行 git pull --ff-only origin main && pnpm install && pnpm build，无损重启后台守护桥服务 (node packages/bridge/dist/cli.js service restart) 并检查 service status。
+```
+执行完毕后，只需在 Chrome 打开 `chrome://extensions` 点击 **PinAgent** 卡片上的 **🔄 刷新** 按钮即可。
+
+### 方式二：一行命令一键升级（Git 克隆源码用户）
+
+在 `pin-agent` 项目根目录运行内置升级脚本（自动完成拉取最新代码、重新构建、同步 Skill 及无损重启 macOS 守护桥服务）：
+
+```bash
+pnpm update:self
+# 等价于: bash scripts/update.sh
+```
+
+或者分步手动执行：
+
+```bash
+cd /path/to/pin-agent
+git pull origin main
+pnpm install
+pnpm build
+
+# 若已安装为 macOS 后台自启服务（会自动等待进行中的对话流结束后无损重启）：
+node packages/bridge/dist/cli.js service restart
+node packages/bridge/dist/cli.js service status
+
+# 若使用前台终端运行：在原终端按 Ctrl+C 停止后重新运行 pnpm start:bridge
+```
+
+最后一步：**刷新 Chrome 扩展前端**
+1. 在 Chrome 打开 `chrome://extensions`；
+2. 找到 **PinAgent** 卡片，点击右下角的 **🔄 刷新（Reload）** 图标（打开任何已有的 HTML 标签页无需重配，点选或划词会自动热注入新版页面脚本）。
+
+### 方式三：Release 压缩包用户升级扩展
+
+1. 前往 [GitHub Releases](https://github.com/little-carrrot-errr/pin-agent/releases) 下载最新版本的 `pin-agent-chrome-extension-vX.Y.Z.zip`；
+2. 解压覆盖到你原先存放扩展的本地文件夹（同时按上述步骤更新并重启本地 `bridge` 守护桥）；
+3. 打开 `chrome://extensions`，点击 **PinAgent** 卡片右下角的 **🔄 刷新** 图标即可（注：若扩展与本地守护桥有一端忘记刷新/重启，侧边栏顶部会自动给出版本未同步提示）。
 
 ---
 

@@ -1,14 +1,32 @@
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import { describe, expect, it } from 'vitest';
-import { createDefaultConfig, type StickyNotePayload } from '@pin-agent/shared';
+import {
+  BRIDGE_VERSION,
+  HTML_DIR_WORKSPACE_ALIAS,
+  createDefaultConfig,
+  type StickyNotePayload
+} from '@pin-agent/shared';
 import { materializeImageAttachments } from '../config-store.js';
+import { registerWorkspaceDirectory } from '../finder-picker.js';
+import {
+  parseAgyModelsOutput,
+  resolveEffectiveModelAndEffort
+} from '../model-catalog.js';
 import {
   buildShellWrappedSpawn,
   resolveProxyForAgent
 } from '../proxy.js';
 import {
+  classifyWorkdirRelation,
+  extractCleanUserPromptParts,
+  listHistoricalCliSessions,
+  loadHistoricalCliSessionMessages,
+  recordPinAgentSessionTurn
+} from '../session-history.js';
+import {
   buildCliInvocation,
+  buildPersistentCliInvocation,
   composeContextualPrompt,
   extractJsonDraft,
   fallbackMarkdownToNoteDraft,
@@ -512,7 +530,7 @@ describe('Bridge server security guardrails', () => {
       expect(diagResp.status).toBe(200);
       const diagJson = (await diagResp.json()) as { ok: boolean; bridgeVersion: string };
       expect(diagJson.ok).toBe(true);
-      expect(diagJson.bridgeVersion).toBe('0.4.2');
+      expect(diagJson.bridgeVersion).toBe(BRIDGE_VERSION);
 
       const tmpDir = `/tmp/pin-agent-restore-${Date.now()}`;
       await fs.mkdir(`${tmpDir}/.pin-backup`, { recursive: true });
@@ -539,6 +557,186 @@ describe('Bridge server security guardrails', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     } finally {
       await handle.close();
+      process.env.PIN_AGENT_HOME = prevHome;
+    }
+  });
+});
+
+describe('Model & thinking effort discovery, Finder workspace registration & CLI session resume', () => {
+  it('parses agy models catalog and resolves model+effort without passing unsupported --effort to agy', () => {
+    const parsed = parseAgyModelsOutput(
+      [
+        'Fetching available models...',
+        'gemini-4-neon-low\tGemini Neon (Low)',
+        'gemini-4-neon-high\tGemini Neon (High)',
+        'gemini-4-neon-xhigh\tGemini Neon (XHigh)',
+        'gemini-4-carbon-low\tGemini Carbon (Low)',
+        'gemini-4-carbon-high\tGemini Carbon (High)',
+        'gemini-pro-orchestrator-neon\tOrchestrator (Neon)'
+      ],
+      'Gemini Carbon (High)'
+    );
+
+    expect(parsed.cliDefaultFamilyId).toBe('gemini-4-carbon');
+    expect(parsed.cliDefaultEffort).toBe('high');
+    const neon = parsed.families.find((f) => f.id === 'gemini-4-neon')!;
+    expect(neon.label).toBe('Gemini Neon');
+    expect(neon.efforts.map((e) => e.id)).toEqual(['low', 'high', 'xhigh']);
+
+    const orch = parsed.families.find((f) => f.id === 'gemini-pro-orchestrator-neon')!;
+    expect(orch.efforts).toHaveLength(0);
+    expect(orch.modelId).toBe('gemini-pro-orchestrator-neon');
+
+    const cfg = createDefaultConfig();
+    const agyAgent = cfg.agents.find((a) => a.id === 'agy')!;
+    const agyCatalog = {
+      agentId: 'agy',
+      ...parsed,
+      supportsSeparateEffortFlag: false,
+      fetchedLive: true,
+      updatedAt: new Date().toISOString()
+    };
+
+    // 1. Selecting family Gemini Neon + effort XHigh resolves directly to `--model=gemini-4-neon-xhigh` (no --effort!)
+    const r1 = resolveEffectiveModelAndEffort(agyCatalog, agyAgent, 'gemini-4-neon', 'xhigh');
+    expect(r1).toEqual({ modelArg: 'gemini-4-neon-xhigh' });
+    const invAgy = buildPersistentCliInvocation(
+      agyAgent,
+      'agy-stream',
+      ['/repo'],
+      true,
+      '/repo',
+      'conv-99',
+      false,
+      r1
+    );
+    expect(invAgy.args).toContain('--model=gemini-4-neon-xhigh');
+    expect(invAgy.args).toContain('--resume=conv-99');
+    expect(invAgy.args.some((a) => a.startsWith('--effort'))).toBe(false);
+
+    // 2. Keeping model on CLI default ('Gemini Carbon (High)') and changing only effort to 'low' -> `gemini-4-carbon-low`
+    const r2 = resolveEffectiveModelAndEffort(agyCatalog, agyAgent, 'default', 'low');
+    expect(r2).toEqual({ modelArg: 'gemini-4-carbon-low' });
+
+    // 3. Selecting Orchestrator (fixed effort) ignores effort override cleanly
+    const r3 = resolveEffectiveModelAndEffort(
+      agyCatalog,
+      agyAgent,
+      'gemini-pro-orchestrator-neon',
+      'low'
+    );
+    expect(r3).toEqual({ modelArg: 'gemini-pro-orchestrator-neon' });
+
+    // 4. Claude Code passes separate `--model` and `--effort` flags
+    const claudeAgent = cfg.agents.find((a) => a.id === 'claude')!;
+    const rClaude = resolveEffectiveModelAndEffort(
+      null,
+      claudeAgent,
+      'Claude-Opus-4.8',
+      'max'
+    );
+    expect(rClaude).toEqual({ modelArg: 'Claude-Opus-4.8', effortArg: 'max' });
+    const invClaude = buildPersistentCliInvocation(
+      claudeAgent,
+      'claude-stream',
+      ['/repo'],
+      true,
+      '/repo',
+      'sess-88',
+      false,
+      rClaude
+    );
+    expect(invClaude.args).toContain('--model');
+    expect(invClaude.args).toContain('Claude-Opus-4.8');
+    expect(invClaude.args).toContain('--effort');
+    expect(invClaude.args).toContain('max');
+
+    // 5. Codex passes `-c model_reasoning_effort="xhigh"` and `-m`
+    const codexAgent = cfg.agents.find((a) => a.id === 'codex')!;
+    const invCodex = buildCliInvocation(
+      codexAgent,
+      'hi',
+      ['/repo'],
+      true,
+      undefined,
+      '/repo',
+      [],
+      { modelArg: 'gpt-5.4', effortArg: 'xhigh' }
+    );
+    expect(invCodex.args).toContain('model_reasoning_effort="xhigh"');
+    expect(invCodex.args).toContain('gpt-5.4');
+  });
+
+  it('registers Finder-picked directories with collision-free aliases and persists/resumes workspace sessions', async () => {
+    const prevHome = process.env.PIN_AGENT_HOME;
+    const tmpHome = `/tmp/pin-agent-hist-${Date.now()}`;
+    process.env.PIN_AGENT_HOME = tmpHome;
+
+    try {
+      let cfg = createDefaultConfig();
+      const reg1 = registerWorkspaceDirectory(cfg, '/tmp/team-a/backend');
+      expect(reg1.created).toBe(true);
+      expect(reg1.workspace.alias).toBe('backend');
+      cfg = reg1.config;
+
+      // Re-picking the exact same directory reuses existing alias without duplicates
+      const regDup = registerWorkspaceDirectory(cfg, '/tmp/team-a/backend/');
+      expect(regDup.created).toBe(false);
+      expect(regDup.workspace.alias).toBe('backend');
+
+      // Picking a different directory with the same basename disambiguates with parent folder name
+      const reg2 = registerWorkspaceDirectory(cfg, '/tmp/team-b/backend');
+      expect(reg2.created).toBe(true);
+      expect(reg2.workspace.alias).toBe('team-b-backend');
+      cfg = reg2.config;
+
+      // Ancestor/descendant workdir relation check (e.g. HTML inside /notes/wzh/chap1/book.html matches /notes/wzh CLI session!)
+      expect(classifyWorkdirRelation(['/notes/wzh'], '/notes/wzh/chap1')).toBe('related');
+      expect(classifyWorkdirRelation(['/notes/wzh'], '/notes/wzh')).toBe('exact');
+      expect(classifyWorkdirRelation(['/other/project'], '/notes/wzh')).toBe('other');
+
+      // Unwrapping PinAgent contextual prompt from CLI transcript restores clean user question + HTML quote excerpt
+      const unwrapped = extractCleanUserPromptParts(
+        '<USER_REQUEST>\n【阅读上下文（来自本地 HTML 知识页）】\n- 页面标题：测试全书\n- 所在章节：B5 · InnoDB 索引\n- 划词片段：\n"""\n聚簇索引与二级索引回表\n"""\n\n问题：为什么 UUID 主键会导致页分裂？\n</USER_REQUEST>'
+      );
+      expect(unwrapped.text).toBe('为什么 UUID 主键会导致页分裂？');
+      expect(unwrapped.attachedExcerpt).toBe('聚簇索引与二级索引回表');
+      expect(unwrapped.attachedSectionHeading).toBe('B5 · InnoDB 索引');
+
+      // Persist & list/load custom CLI session turns by active HTML working directory
+      await recordPinAgentSessionTurn({
+        agentId: 'opencode',
+        sessionId: 'oc-sess-001',
+        workspacePath: '/tmp/team-a/backend',
+        workspaceAlias: 'backend',
+        userTurn: {
+          role: 'user',
+          text: '解释连接池泄漏排查',
+          attachedExcerpt: 'CLOSE_WAIT 堆积',
+          attachedAnchor: { exact: 'CLOSE_WAIT 堆积', prefix: '报警：', suffix: '原因' },
+          attachedFileUrl: 'file:///tmp/team-a/backend/docs/net.html'
+        },
+        assistantTurn: {
+          role: 'assistant',
+          text: 'CLOSE_WAIT 说明对端已发 FIN 而本端未调 close()。'
+        }
+      });
+
+      const listed = await listHistoricalCliSessions(cfg, {
+        agentId: 'opencode',
+        workspaceAlias: HTML_DIR_WORKSPACE_ALIAS,
+        htmlFilePath: 'file:///tmp/team-a/backend/docs/net.html'
+      });
+      expect(listed.hasActiveWorkdir).toBe(true);
+      expect(listed.sessions[0]?.sessionId).toBe('oc-sess-001');
+      expect(listed.sessions[0]?.workdirRelation).toBe('related');
+
+      const loadedTurns = await loadHistoricalCliSessionMessages(cfg, 'opencode', 'oc-sess-001');
+      expect(loadedTurns).toHaveLength(2);
+      expect(loadedTurns[0].attachedAnchor?.exact).toBe('CLOSE_WAIT 堆积');
+      expect(loadedTurns[1].text).toContain('CLOSE_WAIT');
+    } finally {
+      await fs.rm(tmpHome, { recursive: true, force: true }).catch(() => {});
       process.env.PIN_AGENT_HOME = prevHome;
     }
   });
