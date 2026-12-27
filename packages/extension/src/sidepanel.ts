@@ -2961,9 +2961,20 @@ function renderFullTimeline(scrollToBottom = false): void {
   } else {
     const extVer = chrome.runtime.getManifest?.()?.version || '';
     if (serverBridgeVersion && extVer && serverBridgeVersion !== extVer) {
+      const cmp = serverBridgeVersion.localeCompare(extVer, undefined, { numeric: true });
       const vb = document.createElement('div');
       vb.className = 'version-banner';
-      vb.innerHTML = `💡 检测到版本未同步 (扩展 v${escapeHtml(extVer)} · 守护桥 v${escapeHtml(serverBridgeVersion)})：请在终端运行 <code>node packages/bridge/dist/cli.js service restart</code> 并在 <code>chrome://extensions</code> 点击刷新。`;
+      if (cmp > 0) {
+        vb.innerHTML =
+          `💡 检测到本地守护桥已升级至 <strong>v${escapeHtml(serverBridgeVersion)}</strong>（当前浏览器缓存的扩展仍为 v${escapeHtml(extVer)}）：` +
+          `<button id="btnHotReloadExt" type="button" class="act-chip primary" style="margin-left:6px;padding:2px 9px;font-size:11.5px;">🔄 一键重载扩展至 v${escapeHtml(serverBridgeVersion)}</button>`;
+        vb.querySelector('#btnHotReloadExt')?.addEventListener('click', async () => {
+          await flushDialogStateNow();
+          chrome.runtime.reload();
+        });
+      } else {
+        vb.innerHTML = `💡 检测到守护桥版本较旧 (扩展 v${escapeHtml(extVer)} · 守护桥 v${escapeHtml(serverBridgeVersion)})：请在项目目录运行 <code>node packages/bridge/dist/cli.js service restart</code> 重启守护桥。`;
+      }
       chatView.appendChild(vb);
     }
   }
