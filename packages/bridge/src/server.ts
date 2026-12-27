@@ -38,6 +38,7 @@ import { applyDiscoveryToConfig, discoverLocalEnvironment } from './discover.js'
 import { pickDirectoryNative, registerWorkspaceDirectory } from './finder-picker.js';
 import { saveStickyNoteToHtmlFile } from './html-patcher.js';
 import { getModelCatalogForAgent } from './model-catalog.js';
+import { resolveSourceBadgeToRepoFile } from './path-compactor.js';
 import {
   inspectShellProxyHook,
   maskProxyCredentials,
@@ -60,6 +61,8 @@ export interface BridgeServerHandle {
 interface ManagedBackgroundTurn {
   dialogId: string;
   agentId: string;
+  sessionId?: string;
+  titleHint?: string;
   startedAt: number;
   finished: boolean;
   events: ChatStreamEvent[];
@@ -201,7 +204,7 @@ export async function startBridgeServer(opts?: {
       if (req.method === 'GET' && url.pathname === '/api/config') {
         const config = await loadConfig();
         const detectedAgents = await detectInstalledAgents(config.agents);
-        void prewarmDistillerSession(config, config.defaultAgentId);
+        // Note: Do NOT eagerly spawn __distiller__ CLI on Side Panel startup so we never contend with Turn 1 over proxy_on!
         void getModelCatalogForAgent(config, config.defaultAgentId).catch(() => {});
         sendJson(res, 200, {
           ok: true,
@@ -312,7 +315,35 @@ export async function startBridgeServer(opts?: {
           includeAllDirs,
           limit
         });
+
+        // Mark any session currently streaming in a ManagedBackgroundTurn as 'active'!
+        const activeSessionIds = new Set<string>();
+        for (const t of managedTurns.values()) {
+          if (!t.finished && t.agentId === agentId && t.sessionId) {
+            activeSessionIds.add(t.sessionId);
+          }
+        }
+        for (const s of listing.sessions) {
+          if (activeSessionIds.has(s.sessionId)) {
+            s.status = 'active';
+          }
+        }
+
         sendJson(res, 200, { ok: true, ...listing });
+        return;
+      }
+
+      // GET /api/chat/active (lists all currently running or recently buffered background turns so UI can switch freely without losing streams!)
+      if (req.method === 'GET' && url.pathname === '/api/chat/active') {
+        const turns = Array.from(managedTurns.values()).map((t) => ({
+          dialogId: t.dialogId,
+          agentId: t.agentId,
+          sessionId: t.sessionId,
+          titleHint: t.titleHint,
+          startedAt: t.startedAt,
+          finished: t.finished
+        }));
+        sendJson(res, 200, { ok: true, turns });
         return;
       }
 
@@ -451,7 +482,7 @@ export async function startBridgeServer(opts?: {
           }
           cleanupManagedTurn(body.dialogId);
         }
-        const closed = body.dialogId ? closePersistentDialogSession(body.dialogId) : false;
+        const closed = body.dialogId ? closePersistentDialogSession(body.dialogId, true) : false;
         sendJson(res, 200, { ok: true, closed, activeSessions: getActivePersistentSessionsInfo() });
         return;
       }
@@ -534,6 +565,8 @@ export async function startBridgeServer(opts?: {
           const managed: ManagedBackgroundTurn = {
             dialogId,
             agentId: body.agentId,
+            sessionId: body.sessionId,
+            titleHint: body.prompt.trim().slice(0, 60),
             startedAt,
             finished: false,
             events: [],
@@ -544,6 +577,11 @@ export async function startBridgeServer(opts?: {
           };
 
           const broadcast = (ev: ChatStreamEvent) => {
+            if (ev.type === 'session' && ev.sessionId) {
+              managed.sessionId = ev.sessionId;
+            } else if (ev.type === 'done' && ev.sessionId) {
+              managed.sessionId = ev.sessionId;
+            }
             if (ev.type === 'heartbeat') {
               // Update latest elapsed time without bloating replay buffer
               const lastIdx = managed.events.length - 1;
@@ -791,31 +829,43 @@ export async function startBridgeServer(opts?: {
         return;
       }
 
-      // POST /api/ide/open (click source badge -> jump straight to file:line in local IDE)
+      // POST /api/ide/open (click source badge -> resolves relative path OR `pkg.ClassName:line` and jumps straight into local IDE!)
       if (req.method === 'POST' && url.pathname === '/api/ide/open') {
         const body = await readJsonBody<{ repoAlias?: string; source: string }>(req);
         const config = await loadConfig();
-        const ws =
-          config.workspaces.find((w) => w.alias === body.repoAlias) || config.workspaces[0];
-        if (!ws) {
-          sendJson(res, 404, { ok: false, error: '尚未配置关联的本地代码仓库别名' });
+        if (config.workspaces.length === 0) {
+          sendJson(res, 404, { ok: false, error: '尚未配置关联的本地工作目录 / 代码仓库' });
           return;
         }
-        const match = body.source.trim().match(/^([^\s:·]+)(?::(\d+))?/);
-        if (!match) {
-          sendJson(res, 400, { ok: false, error: `无法从徽章解析文件路径: ${body.source}` });
-          return;
-        }
-        const relFile = match[1];
-        const line = match[2] ? Number(match[2]) : 1;
-        const absTarget = path.resolve(ws.path, relFile);
-        if (!absTarget.startsWith(path.resolve(ws.path))) {
-          sendJson(res, 403, { ok: false, error: '路径越界拦截' });
-          return;
-        }
-        await fs.access(absTarget);
 
-        const scheme = ws.ideScheme || 'vscode';
+        const primaryWs = config.workspaces.find((w) => w.alias === body.repoAlias);
+        const candidateWorkspaces = primaryWs
+          ? [primaryWs, ...config.workspaces.filter((w) => w.alias !== primaryWs.alias)]
+          : config.workspaces;
+
+        let resolvedHit: {
+          ws: (typeof config.workspaces)[number];
+          absTarget: string;
+          line: number;
+        } | null = null;
+
+        for (const ws of candidateWorkspaces) {
+          const found = await resolveSourceBadgeToRepoFile(ws.path, body.source);
+          if (found) {
+            resolvedHit = { ws, absTarget: found.absTarget, line: found.line };
+            break;
+          }
+        }
+
+        if (!resolvedHit) {
+          sendJson(res, 404, {
+            ok: false,
+            error: `未在关联工作目录中找到对应源码文件: ${body.source}`
+          });
+          return;
+        }
+
+        const scheme = resolvedHit.ws.ideScheme || 'vscode';
         const bin =
           scheme === 'cursor'
             ? 'cursor'
@@ -826,12 +876,16 @@ export async function startBridgeServer(opts?: {
                 : 'code';
         const args =
           scheme === 'idea'
-            ? ['--line', String(line), absTarget]
-            : ['-g', `${absTarget}:${line}`];
+            ? ['--line', String(resolvedHit.line), resolvedHit.absTarget]
+            : ['-g', `${resolvedHit.absTarget}:${resolvedHit.line}`];
 
         const child = spawn(bin, args, { detached: true, stdio: 'ignore' });
         child.unref();
-        sendJson(res, 200, { ok: true, opened: `${absTarget}:${line}`, ide: bin });
+        sendJson(res, 200, {
+          ok: true,
+          opened: `${resolvedHit.absTarget}:${resolvedHit.line}`,
+          ide: bin
+        });
         return;
       }
 

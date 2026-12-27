@@ -18,6 +18,10 @@ import {
   getModelCatalogForAgent,
   resolveEffectiveModelAndEffort
 } from './model-catalog.js';
+import {
+  compactPathsInText,
+  compactSourceReference
+} from './path-compactor.js';
 import { recordPinAgentSessionTurn } from './session-history.js';
 import {
   SHELL_STDOUT_SENTINEL,
@@ -178,10 +182,13 @@ export function composeContextualPrompt(
     req.prompt.trim() ||
     (imagePaths.length > 0 ? '请仔细查看我附带的截图并结合上下文进行解析说明。' : '');
 
+  const conciseRule =
+    '【输出与路径精简铁律】：① 回答请直奔主题、简洁明了（先给 1 句话定调结论，再用精炼要点或小表格拆解核心机制，拒绝冗长铺垫与空话）；② 引用代码文件时**严禁输出本机绝对路径或 `file:///...` 链接**，Java/Kotlin 类统一简写为 `包名简写.类名:行号`（如 `gateway.config.WebSocketConfig:142`），其他文件统一用简短相对路径（如 `starter/pom.xml:58-76`）。';
+
   const roGuard = opts.readOnly
     ? opts.hasRepo
-      ? '（侧栏只读考证模式：请结合关联代码仓库检索真实源码并给出文件名与行号依据；请直接在对话中输出结论/图表，严禁修改任何文件，也无需读取或编辑本地 HTML 页面——用户点击回答下方「钉入便签」即可自动写入 HTML。）'
-      : '（侧栏只读对话模式 · 未绑定外部代码仓库：请直接基于下方附带的段落/截图与技术原理在对话中快速作答或绘制图表；切勿自行扫描或修改本地 HTML 文件——用户点击回答下方「钉入便签」即可一键嵌入页面。）'
+      ? `（侧栏只读考证模式：请检索关联仓库真实源码作答，严禁修改任何文件，也无需读取本地 HTML 页面——用户点击「钉入便签」即可嵌入页面。）\n${conciseRule}`
+      : `（侧栏只读对话模式 · 未绑定外部代码仓库：请直接基于下方段落/截图与技术原理精炼作答，切勿扫描或修改本地 HTML 文件。）\n${conciseRule}`
     : opts.htmlLocation
       ? [
           '【✏️ 当前已开启「可改 HTML」直编模式 — 允许直接原地修改左侧本地 HTML 文件】：',
@@ -189,15 +196,15 @@ export function composeContextualPrompt(
           opts.htmlLocation.approxLine
             ? `- 用户选中内容所在精确行号：约第 ${opts.htmlLocation.approxLine} 行（请直接用 read_file 读取第 ${Math.max(1, opts.htmlLocation.approxLine - 45)}~${Math.min(opts.htmlLocation.totalLines, opts.htmlLocation.approxLine + 95)} 行附近，切勿从第 1 行盲扫整份文件！）`
             : '- 请先用 grep_search 定位目标章节行号后再读取对应片段，切勿盲扫整份大文件。',
-          '- 原地修改铁律：若用户希望将绘图（如内联 <svg class="arch-svg"> / .diagram-box）、对比表格（<table class="cmp-table"> 或 .sn-table）或深入讲解补充进该章节，请严格复用该 HTML 文件已有的 CSS 类名与排版风格，使用局部精确编辑工具（edit_file / replace_file_content）写入目标位置，严禁破坏文件其余章节与脚本！修改完成后请在对话中简明汇总新增/修改要点（浏览器会自动刷新左侧页面展示你的修改）。'
+          '- 原地修改铁律：请严格复用该 HTML 文件已有的 CSS 类名与排版风格，使用局部精确编辑工具（edit_file / replace_file_content）写入目标位置（若插入 `.pa-sticky-note` 便签需确保包含 `hidden` 属性及 `.pa-note-ref` 触发器，且源码引用一律用 `包名.类名:行号` 或简短相对路径，严禁写入本机绝对路径！）。修改完成后在对话中用 2~3 条极简要点汇总改动即可。'
         ].join('\n')
-      : '';
+      : conciseRule;
 
   const followupRoHint =
     opts.readOnly && opts.isFollowupTurnInSameProcess
-      ? '（提醒：当前仍为侧栏只读对话模式，请直接在回复中输出内容或时序图，切勿自行读取/修改本地 HTML 文件；用户可通过侧栏「钉入便签」按钮一键嵌入页面。）'
+      ? '（提醒：保持简洁直给；源码引用只写 `包名.类名:行号` 或简短相对路径，严禁输出绝对路径或读取/修改本地 HTML 文件。）'
       : !opts.readOnly && opts.isFollowupTurnInSameProcess && opts.htmlLocation
-        ? `（提醒：当前处于「可改 HTML」模式，目标文件：${opts.htmlLocation.absPath}${opts.htmlLocation.approxLine ? `，当前选中处约第 ${opts.htmlLocation.approxLine} 行` : ''}；如需修改页面请直接局部精确编辑该 HTML 文件。）`
+        ? `（提醒：当前处于「可改 HTML」模式，目标文件：${opts.htmlLocation.absPath}${opts.htmlLocation.approxLine ? `，约第 ${opts.htmlLocation.approxLine} 行` : ''}；源码引用严禁写入本机绝对路径，总结回复请保持极简。）`
         : '';
 
   const imageSection =
@@ -283,6 +290,7 @@ export function buildPersistentCliInvocation(
 
   if (kind === 'agy-stream') {
     const args: string[] = [
+      '--no-server',
       '--input-format=stream-json',
       '--output-format=stream-json',
       '--disable-slash-commands'
@@ -370,7 +378,7 @@ export function buildCliInvocation(
 
   // 1. Antigravity CLI (`agy`) one-shot mode (used for standalone distill/verify when no dialogId)
   if (cmdBase === 'agy' || id === 'agy') {
-    const args: string[] = ['--output-format=stream-json', '--disable-slash-commands'];
+    const args: string[] = ['--no-server', '--output-format=stream-json', '--disable-slash-commands'];
     if (!readOnly) args.push('--dangerously-skip-permissions');
     if (effectiveModel) args.push(`--model=${effectiveModel}`);
     for (const dir of workspacePaths) {
@@ -638,9 +646,23 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
         });
       }
 
+      // Explicit error step handling (`step_type === "error_message"` must NOT be misclassified as a tool call!)
+      const rawStepErr =
+        su.error_message ??
+        su.errorMessage ??
+        (stepType === 'error_message' ? su.message ?? su.text ?? su.content : undefined);
+      if (stepType === 'error_message') {
+        if (typeof rawStepErr === 'string' && rawStepErr.trim()) {
+          events.push({ type: 'error', message: rawStepErr.trim() });
+        }
+        return events;
+      }
+
       // Rich tool call parsing (`tool_name` + `tool_info.parameters` + `tool_info.output`)
-      if (stepType && stepType !== 'user_input' && stepType !== 'agent_response') {
-        const realToolName = String(su.tool_name || su.tool_info?.name || stepType);
+      const isActualToolStep =
+        stepType === 'tool' || Boolean(su.tool_name || su.tool_info?.name);
+      if (isActualToolStep) {
+        const realToolName = String(su.tool_name || su.tool_info?.name || 'tool');
         const paramSummary =
           summarizeToolParameters(su.tool_info?.parameters) ||
           (typeof su.target === 'string' ? su.target : undefined);
@@ -678,9 +700,8 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
         }
       }
 
-      const errMsg = su.error_message ?? su.errorMessage;
-      if (typeof errMsg === 'string' && errMsg) {
-        events.push({ type: 'error', message: errMsg });
+      if (typeof rawStepErr === 'string' && rawStepErr && su.state !== 'ERROR') {
+        events.push({ type: 'error', message: rawStepErr });
       }
       return events;
     }
@@ -859,10 +880,24 @@ interface PersistentCliSession {
 
 const SESSION_IDLE_TTL_MS = 30 * 60 * 1000; // 30 minutes idle keep-alive
 const persistentSessions = new Map<string, PersistentCliSession>();
+// Remembers `(dialogId -> { agentId, sessionId })` across process restarts / idle timeouts so the same dialog window ALWAYS stays in the same CLI conversation!
+const dialogSessionBindings = new Map<string, { agentId: string; sessionId: string }>();
 
-export function closePersistentDialogSession(dialogId: string): boolean {
+export function closePersistentDialogSession(
+  dialogId: string,
+  forgetSessionBinding = false
+): boolean {
+  if (forgetSessionBinding) {
+    dialogSessionBindings.delete(dialogId);
+  }
   const sess = persistentSessions.get(dialogId);
   if (!sess) return false;
+  if (!forgetSessionBinding && sess.sessionId) {
+    dialogSessionBindings.set(dialogId, {
+      agentId: sess.agentId,
+      sessionId: sess.sessionId
+    });
+  }
   persistentSessions.delete(dialogId);
   clearTimeout(sess.idleTimer);
   sess.dead = true;
@@ -974,6 +1009,12 @@ function spawnPersistentSession(
     const parsed = parseCliOutputLine(line, active.state);
     if (active.state.sessionId) {
       sess.sessionId = active.state.sessionId;
+      if (!dialogId.startsWith('__distiller__')) {
+        dialogSessionBindings.set(dialogId, {
+          agentId: agent.id,
+          sessionId: active.state.sessionId
+        });
+      }
     }
 
     const firstToolStart = parsed.find((ev) => ev.type === 'tool' && ev.state === 'start');
@@ -1115,24 +1156,38 @@ async function runPersistentTurn(
   let sess = persistentSessions.get(dialogId);
   let reusedProcess = false;
 
-  // Preserve sessionId if the user switched model, effort, proxy, or readOnly/writable mode mid-conversation,
-  // or if they chose a different historical CLI session to `--resume`!
-  let effectiveResumeSessionId = req.sessionId || sess?.sessionId;
+  // Guarantee same-window conversation continuity as long as CLI (`agent.id`) hasn't changed,
+  // even if the subprocess exited, idle-timed-out, or changed model/effort/readOnly/workdir!
+  const boundForDialog = dialogSessionBindings.get(dialogId);
+  const boundSid =
+    boundForDialog && boundForDialog.agentId === agent.id
+      ? boundForDialog.sessionId
+      : undefined;
+  const sessSid = sess && sess.agentId === agent.id ? sess.sessionId : undefined;
+
+  let effectiveResumeSessionId = req.sessionId || sessSid || boundSid;
   const sessionSwitchedExplicitly = Boolean(
     sess && req.sessionId && sess.sessionId && req.sessionId !== sess.sessionId
   );
   if (sessionSwitchedExplicitly) {
     effectiveResumeSessionId = req.sessionId;
   }
+  if (effectiveResumeSessionId && !dialogId.startsWith('__distiller__')) {
+    dialogSessionBindings.set(dialogId, {
+      agentId: agent.id,
+      sessionId: effectiveResumeSessionId
+    });
+  }
 
   if (
     sess &&
     (sess.dead ||
+      sess.agentId !== agent.id ||
       sess.fingerprint !== fingerprint ||
       sess.activeTurn !== null ||
       sessionSwitchedExplicitly)
   ) {
-    closePersistentDialogSession(dialogId);
+    closePersistentDialogSession(dialogId, false);
     sess = undefined;
   }
 
@@ -1206,7 +1261,9 @@ async function runPersistentTurn(
     proxyDetail: sess.proxyExec.proxyDetail,
     commandPreview: reusedProcess
       ? `[复用常驻进程 PID ${sess.child.pid} · 第 ${sess.turnCount} 轮] ${sess.commandPreview}`
-      : `[新建常驻进程 PID ${sess.child.pid}] ${sess.commandPreview}`,
+      : effectiveResumeSessionId
+        ? `[续接同会话 #${effectiveResumeSessionId.slice(0, 8)} · PID ${sess.child.pid}] ${sess.commandPreview}`
+        : `[新建常驻进程 PID ${sess.child.pid}] ${sess.commandPreview}`,
     resolvedModel: resolvedModelEffort.modelArg,
     resolvedEffort: resolvedModelEffort.effortArg
   });
@@ -1348,7 +1405,7 @@ export async function runAgentChatStream(
       },
       assistantTurn: {
         role: 'assistant',
-        text: res.fullText,
+        text: compactPathsInText(res.fullText, workspacePaths),
         createdAt: nowIso
       }
     });
@@ -1423,7 +1480,21 @@ export async function runAgentChatStream(
       )
     : undefined;
 
-  // Fallback one-shot execution (for standalone distill / verify / CLIs without stream-json stdin)
+  // Fallback one-shot execution (for standalone distill / verify / CLIs without stream-json stdin like codex, opencode, gemini)
+  const oneShotBound =
+    req.dialogId && !req.dialogId.startsWith('__distiller__')
+      ? dialogSessionBindings.get(req.dialogId)
+      : undefined;
+  const effectiveOneShotSessionId =
+    req.sessionId ||
+    (oneShotBound && oneShotBound.agentId === agent.id ? oneShotBound.sessionId : undefined);
+  if (effectiveOneShotSessionId && req.dialogId && !req.dialogId.startsWith('__distiller__')) {
+    dialogSessionBindings.set(req.dialogId, {
+      agentId: agent.id,
+      sessionId: effectiveOneShotSessionId
+    });
+  }
+
   const fallbackCwd = resolveCwdForTurn(
     workspacePaths,
     req.htmlContext?.filePath,
@@ -1433,12 +1504,13 @@ export async function runAgentChatStream(
   const fullPrompt = composeContextualPrompt(
     {
       ...req,
-      htmlContext: req.sessionId && !req.htmlContext?.selectedText ? undefined : req.htmlContext
+      htmlContext:
+        effectiveOneShotSessionId && !req.htmlContext?.selectedText ? undefined : req.htmlContext
     },
     {
       readOnly,
       hasRepo: workspacePaths.length > 0,
-      isFollowupTurnInSameProcess: Boolean(req.sessionId),
+      isFollowupTurnInSameProcess: Boolean(effectiveOneShotSessionId),
       imagePaths,
       htmlLocation
     }
@@ -1448,7 +1520,7 @@ export async function runAgentChatStream(
     fullPrompt,
     allowedDirs,
     readOnly,
-    req.sessionId,
+    effectiveOneShotSessionId,
     fallbackCwd,
     imagePaths,
     resolvedModelEffort
@@ -1486,7 +1558,7 @@ export async function runAgentChatStream(
     const state: StreamParserState = {
       emittedIncrementalDelta: false,
       fullText: '',
-      sessionId: req.sessionId
+      sessionId: effectiveOneShotSessionId
     };
     let stderrBuf = '';
 
@@ -1513,6 +1585,12 @@ export async function runAgentChatStream(
         onEvent({ type: 'raw', stream: 'stdout', line });
       }
       const parsed = parseCliOutputLine(line, state);
+      if (state.sessionId && req.dialogId && !req.dialogId.startsWith('__distiller__')) {
+        dialogSessionBindings.set(req.dialogId, {
+          agentId: agent.id,
+          sessionId: state.sessionId
+        });
+      }
       for (const ev of parsed) {
         onEvent(ev);
       }
@@ -1593,10 +1671,13 @@ export async function distillConversationToNote(
   req: DistillNoteRequest,
   signal?: AbortSignal
 ): Promise<DistilledNoteDraft> {
+  const workspacePaths = resolveWorkspacePaths(config, req.repoAliases);
+  const cleanedAnswerMd = compactPathsInText(req.answerMarkdown, workspacePaths);
   const fallbackDraft = fallbackMarkdownToNoteDraft(
     req.selectedText,
     req.question,
-    req.answerMarkdown
+    cleanedAnswerMd,
+    workspacePaths
   );
 
   const tpl =
@@ -1608,7 +1689,8 @@ export async function distillConversationToNote(
 
 重要补充约束：
 - 请仅基于下方已给出的【Agent 考证回答】直接提炼为紧凑的 HTML 便签 JSON，严禁调用任何文件/搜索工具。
-- "bodyHtml" 字段绝对不能为空！必须包含结构化要点（<ul><li>、<table class="sn-table"> 或 <pre class="sn-diagram">）。
+- 严禁在 sourceBadge、leadHtml 或 bodyHtml 中输出任何 /Users/... 或 file:///... 绝对路径！统一简化为「包名.类名:行号」或简短相对路径。
+- "bodyHtml" 字段绝对不能为空！必须包含精炼结构化要点（<ul><li>、<table class="sn-table"> 或 <pre class="sn-diagram">）。
 
 ---
 【原文划词片段】：
@@ -1618,7 +1700,7 @@ ${req.selectedText.slice(0, 800)}
 ${req.question.slice(0, 500)}
 
 【Agent 考证回答】：
-${req.answerMarkdown.slice(0, 8000)}
+${cleanedAnswerMd.slice(0, 8000)}
 ---
 请立即直接输出合法 JSON 对象（不要加 \`\`\`json 代码围栏）：`;
 
@@ -1743,9 +1825,8 @@ ${req.answerMarkdown.slice(0, 8000)}
     signal?.removeEventListener('abort', onParentAbort);
   }
 
-  const parsed = extractJsonDraft(rawOutput);
+  const parsed = extractJsonDraft(rawOutput, workspacePaths);
   if (parsed) {
-    // Guarantee bodyHtml is never blank or shorter than meaningful HTML
     if (!parsed.bodyHtml || parsed.bodyHtml.replace(/<[^>]+>/g, '').trim().length < 8) {
       parsed.bodyHtml = fallbackDraft.bodyHtml;
     }
@@ -1760,7 +1841,10 @@ ${req.answerMarkdown.slice(0, 8000)}
   return fallbackDraft;
 }
 
-export function extractJsonDraft(raw: string): DistilledNoteDraft | null {
+export function extractJsonDraft(
+  raw: string,
+  workspacePaths: string[] = []
+): DistilledNoteDraft | null {
   const trimmed = raw.trim();
   const fenceStripped = trimmed
     .replace(/^```(?:json)?\s*/i, '')
@@ -1784,9 +1868,11 @@ export function extractJsonDraft(raw: string): DistilledNoteDraft | null {
           .replace(/^📌\s*/, '')
           .slice(0, 28),
         cardTitle: String(obj.cardTitle || obj.badgeTitle || 'AI 考证便签').replace(/^📌\s*/, ''),
-        sourceBadge: obj.sourceBadge ? String(obj.sourceBadge) : '',
-        leadHtml: obj.leadHtml ? String(obj.leadHtml) : '',
-        bodyHtml: body
+        sourceBadge: obj.sourceBadge
+          ? compactSourceReference(String(obj.sourceBadge), workspacePaths)
+          : '',
+        leadHtml: obj.leadHtml ? compactPathsInText(String(obj.leadHtml), workspacePaths) : '',
+        bodyHtml: compactPathsInText(body, workspacePaths)
       };
     }
   } catch {
@@ -1798,8 +1884,10 @@ export function extractJsonDraft(raw: string): DistilledNoteDraft | null {
 export function fallbackMarkdownToNoteDraft(
   selectedText: string,
   question: string,
-  answerMarkdown: string
+  answerMarkdown: string,
+  workspacePaths: string[] = []
 ): DistilledNoteDraft {
+  const cleanedMd = compactPathsInText(answerMarkdown, workspacePaths);
   const cleanQ = question.replace(/\s+/g, ' ').trim();
   const cleanSel = selectedText.replace(/\s+/g, ' ').trim();
   const isVagueQ = /^(啥玩意|看不懂|没看懂|什么意思|解释一下|讲讲|说说)[，,。？?!！\s]*/.test(cleanQ);
@@ -1814,14 +1902,20 @@ export function fallbackMarkdownToNoteDraft(
         ? `拆解：${cleanSel.slice(0, 38)}${cleanSel.length > 38 ? '...' : ''}`
         : `关于「${shortTitle}」的解析`;
 
-  // Auto-extract source file:line citation if present in answer
-  const srcMatch = answerMarkdown.match(
-    /\b([A-Za-z0-9_./-]+\.(?:java|ts|tsx|js|py|go|rs|cpp|c|xml|yaml|yml|sql|kt)):(\d+(?:-\d+)?)\b/
-  );
-  const sourceBadge = srcMatch ? `${srcMatch[1]}:${srcMatch[2]}` : '';
+  // Auto-extract source file:line or pkg.Class:line citation if present in answer
+  const srcMatch =
+    cleanedMd.match(
+      /\b([A-Za-z0-9_./-]+(?:\.(?:java|ts|tsx|js|py|go|rs|cpp|c|xml|yaml|yml|sql|kt))):(\d+(?:-\d+)?)\b/
+    ) ||
+    cleanedMd.match(
+      /`([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)*\.[A-Z][A-Za-z0-9_]*):(\d+(?:-\d+)?)`/
+    );
+  const sourceBadge = srcMatch
+    ? compactSourceReference(`${srcMatch[1]}:${srcMatch[2]}`, workspacePaths)
+    : '';
 
   // Auto-extract concise 1-sentence takeaway for .sn-lead
-  const lines = answerMarkdown
+  const lines = cleanedMd
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith('```') && !l.startsWith('|') && !/^[-=]{3,}$/.test(l));
@@ -1838,7 +1932,7 @@ export function fallbackMarkdownToNoteDraft(
       : `💡 一句话破题：${rawLead}`
     : '';
 
-  const htmlParagraphs = simpleMarkdownToHtml(answerMarkdown);
+  const htmlParagraphs = simpleMarkdownToHtml(cleanedMd);
   return {
     badgeTitle: shortTitle,
     cardTitle,
@@ -1864,7 +1958,14 @@ export function simpleMarkdownToHtml(md: string): string {
   const inlineFmt = (s: string) =>
     s
       .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-      .replace(/`([^`\n]+)`/g, '<code>$1</code>');
+      .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+      .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, href) => {
+        if (/^https?:\/\//i.test(href)) {
+          return `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+        }
+        const shortRef = compactSourceReference(href);
+        return `<code>${shortRef || label}</code>`;
+      });
 
   const rawLines = withPlaceholders.split(/\r?\n/);
   const out: string[] = [];

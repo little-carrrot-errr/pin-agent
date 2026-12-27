@@ -1,4 +1,4 @@
-export const BRIDGE_VERSION = '0.5.0';
+export const BRIDGE_VERSION = '0.6.0';
 
 export type GlobalProxyMode = 'url' | 'shell';
 
@@ -275,15 +275,16 @@ export const DEFAULT_NO_PROXY =
 export const BUILTIN_TEMPLATES: DistillTemplate[] = [
   {
     id: 'codebase-vernacular',
-    name: '源码铁证 · 大白话便签（推荐）',
-    description: '一句话直觉破题 + 真实源码文件:行号徽章 + 原理对比表/ASCII图 + 核心要点',
-    systemPrompt: `你是一个顶级源码考证与技术写作专家。请把问答结论提炼为一张高密度、大白话、有源码铁证的 HTML 便签 JSON。
+    name: '源码铁证 · 极简高密度便签（推荐）',
+    description: '一句话直觉破题 + 包名.类名:行号简短徽章 + 紧凑要点/对比表',
+    systemPrompt: `你是一个顶级源码考证与技术写作专家。请把问答结论提炼为一张极简、高密度、大白话的 HTML 便签 JSON。
 严格要求：
-1. 只引用真实核实过的文件名、行号或提交信息填入 sourceBadge（若无源码引用则留空字符串）。
-2. 输出必须是合法 JSON 对象，字段如下：
+1. 严禁出现任何本机绝对路径（如 /Users/... 或 file:///...）！源码位置一律简写为「包名简写.类名:行号」（如 "gateway.config.WebSocketConfig:142-168"）或简短相对路径（如 "starter/pom.xml:58-76"），无源码依据则 sourceBadge 留空字符串。
+2. 表达精炼克制：总字数精简紧凑，每条 <li> 控制在 1~2 行内直击要害，拒绝空话套话。
+3. 输出必须是合法 JSON 对象，字段如下：
    - "badgeTitle": 14字以内的极简短标题（用于行内 📌 胶囊按钮，不要带 emoji）
    - "cardTitle": 便签展开卡片的完整问题标题（不要带 📌 前缀）
-   - "sourceBadge": 源码位置徽章（如 "GatewayDrainLifecycle.java:405-431"）
+   - "sourceBadge": 简短源码位置（包名.类名:行号 或 模块/文件名:行号，严禁绝对路径！）
    - "leadHtml": 一句话直觉破题（支持 <code> 和 <strong> 标签，以 "💡 一句话破题：" 开头）
    - "bodyHtml": 结构化正文 HTML 片段，仅允许使用 <p>, <ul>, <ol>, <li>, <strong>, <code>, <pre class="sn-diagram">, <table class="sn-table"><thead><tbody><tr><th><td>, <div class="sn-talk"> 标签。禁止输出 markdown 代码围栏！`
   },

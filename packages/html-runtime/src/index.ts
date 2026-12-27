@@ -107,7 +107,7 @@ mark.pa-highlight.pa-flash {
   animation: paStickySlideIn 0.18s ease-out;
   text-align: left;
 }
-.pa-sticky-note[hidden] {
+.pa-sticky-note[hidden], .sticky-note[hidden], .sticky-note-clone[hidden] {
   display: none !important;
 }
 .pa-sticky-note::before {
@@ -347,119 +347,85 @@ export const SELF_CONTAINED_JS = `
   }
   window.__PIN_AGENT_RUNTIME_ACTIVE__ = true;
 
-  function bindClose(noteEl, triggerBtn) {
-    var closeBtn = noteEl.querySelector('.sticky-note-close');
-    if (closeBtn && !closeBtn.dataset.paCloseBound && !closeBtn.dataset.bound) {
-      closeBtn.dataset.paCloseBound = 'true';
-      closeBtn.addEventListener('click', function (e) {
-        e.stopPropagation();
-        noteEl.hidden = true;
-        if (triggerBtn) {
-          triggerBtn.classList.remove('is-open');
-          triggerBtn.setAttribute('aria-expanded', 'false');
-        } else if (noteEl.id) {
-          document.querySelectorAll('[data-note="' + noteEl.id + '"]').forEach(function (b) {
-            if (b.tagName === 'BUTTON' && !b._cloneNote) {
-              b.classList.remove('is-open');
-              b.setAttribute('aria-expanded', 'false');
-            }
-          });
+  function resolveNoteAndTrigger(btn) {
+    var noteId = btn.getAttribute('data-note');
+    var canonical = noteId ? document.getElementById(noteId) : null;
+    if (!canonical) return null;
+
+    var hostBlock = btn.closest('li, .qa-layer, p, .pillar-best, blockquote, td, .diagram-box, figure, section, article, div');
+    if (
+      btn.nextElementSibling === canonical ||
+      (hostBlock && (hostBlock.contains(canonical) || hostBlock.nextElementSibling === canonical))
+    ) {
+      return canonical;
+    }
+    if (!btn._cloneNote || !btn._cloneNote.isConnected) {
+      var clone = canonical.cloneNode(true);
+      clone.removeAttribute('id');
+      clone.classList.add('sticky-note-clone');
+      clone.setAttribute('data-source-note', noteId);
+      clone.hidden = true;
+      if (hostBlock && hostBlock.tagName === 'P') {
+        hostBlock.insertAdjacentElement('afterend', clone);
+      } else if (hostBlock) {
+        hostBlock.appendChild(clone);
+      } else {
+        btn.insertAdjacentElement('afterend', clone);
+      }
+      btn._cloneNote = clone;
+    }
+    return btn._cloneNote;
+  }
+
+  function closeStickyNoteCard(noteEl) {
+    if (!noteEl) return;
+    noteEl.hidden = true;
+    var noteId = noteEl.id || noteEl.getAttribute('data-source-note') || '';
+    if (noteId) {
+      document.querySelectorAll('button[data-note="' + noteId + '"]').forEach(function (b) {
+        if (noteEl.classList.contains('sticky-note-clone')) {
+          if (b._cloneNote === noteEl) {
+            b.classList.remove('is-open');
+            b.setAttribute('aria-expanded', 'false');
+          }
+        } else if (!b._cloneNote) {
+          b.classList.remove('is-open');
+          b.setAttribute('aria-expanded', 'false');
         }
       });
     }
   }
 
-  function bindActions(noteEl) {
-    if (noteEl.dataset.paActionsBound) return;
-    noteEl.dataset.paActionsBound = 'true';
-    var followupBtn = noteEl.querySelector('.pa-btn-followup');
-    if (followupBtn) {
-      followupBtn.addEventListener('click', function (e) {
-        e.stopPropagation();
-        document.dispatchEvent(new CustomEvent('pin-agent:followup', {
-          detail: {
-            noteId: noteEl.id || noteEl.dataset.sourceNote,
-            agentId: noteEl.dataset.agent || '',
-            sessionId: noteEl.dataset.sessionId || '',
-            repoAlias: noteEl.dataset.repo || ''
-          }
-        }));
-      });
+  // Capture-phase event delegation: works offline on any cloud drive without extension,
+  // and defers cleanly to PinAgent Content Script when extension is active to prevent double-toggling!
+  document.addEventListener('click', function (e) {
+    if (document.documentElement.getAttribute('data-pin-agent-ext') === 'active') return;
+    var target = e.target && e.target.closest ? e.target : (e.target && e.target.parentElement ? e.target.parentElement : null);
+    if (!target) return;
+
+    var closeBtn = target.closest('.pa-sticky-note .sticky-note-close, .sticky-note-clone .sticky-note-close');
+    if (closeBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      closeStickyNoteCard(closeBtn.closest('.pa-sticky-note, .sticky-note'));
+      return;
     }
-    var deleteBtn = noteEl.querySelector('.pa-btn-delete');
-    if (deleteBtn) {
-      deleteBtn.addEventListener('click', function (e) {
-        e.stopPropagation();
-        document.dispatchEvent(new CustomEvent('pin-agent:delete', {
-          detail: { noteId: noteEl.id || noteEl.dataset.sourceNote }
-        }));
-      });
+
+    var refBtn = target.closest('.pa-note-ref[data-note]');
+    if (refBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+      var targetNote = resolveNoteAndTrigger(refBtn);
+      if (!targetNote) return;
+      var willOpen = targetNote.hidden;
+      targetNote.hidden = !willOpen;
+      refBtn.classList.toggle('is-open', willOpen);
+      refBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+      return;
     }
-    var srcBadge = noteEl.querySelector('.sticky-note-src');
-    if (srcBadge) {
-      srcBadge.addEventListener('click', function (e) {
-        e.stopPropagation();
-        document.dispatchEvent(new CustomEvent('pin-agent:open-source', {
-          detail: {
-            source: srcBadge.textContent || '',
-            repoAlias: noteEl.dataset.repo || ''
-          }
-        }));
-      });
-    }
-  }
-
-  function bindTriggers() {
-    document.querySelectorAll('.pa-sticky-note[id]').forEach(function (noteEl) {
-      bindClose(noteEl, null);
-      bindActions(noteEl);
-    });
-
-    document.querySelectorAll('.pa-note-ref[data-note]').forEach(function (btn) {
-      if (btn.dataset.paBound) return;
-      btn.dataset.paBound = 'true';
-      btn.addEventListener('click', function (e) {
-        e.stopPropagation();
-        var noteId = btn.getAttribute('data-note');
-        var canonical = noteId ? document.getElementById(noteId) : null;
-        if (!canonical) return;
-
-        var hostBlock = btn.closest('li, .qa-layer, p, blockquote, td, section, article, div');
-        var targetNote = null;
-        if (
-          btn.nextElementSibling === canonical ||
-          (hostBlock && (hostBlock.contains(canonical) || hostBlock.nextElementSibling === canonical))
-        ) {
-          targetNote = canonical;
-        } else {
-          if (!btn._cloneNote) {
-            var clone = canonical.cloneNode(true);
-            clone.removeAttribute('id');
-            clone.classList.add('sticky-note-clone');
-            clone.dataset.sourceNote = noteId;
-            clone.hidden = true;
-            var closeBtn = clone.querySelector('.sticky-note-close');
-            if (closeBtn) {
-              delete closeBtn.dataset.paCloseBound;
-              delete closeBtn.dataset.bound;
-            }
-            delete clone.dataset.paActionsBound;
-            if (hostBlock) hostBlock.appendChild(clone);
-            else btn.insertAdjacentElement('afterend', clone);
-            btn._cloneNote = clone;
-            bindClose(clone, btn);
-            bindActions(clone);
-          }
-          targetNote = btn._cloneNote;
-        }
-
-        var willOpen = targetNote.hidden;
-        targetNote.hidden = !willOpen;
-        btn.classList.toggle('is-open', willOpen);
-        btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
-      });
-    });
-  }
+  }, true);
 
   function renderDock() {
     var notes = Array.prototype.slice.call(document.querySelectorAll('.sticky-note[id], .pa-sticky-note[id]'));
@@ -537,7 +503,6 @@ export const SELF_CONTAINED_JS = `
   }
 
   window.__PIN_AGENT_REFRESH__ = function () {
-    bindTriggers();
     renderDock();
   };
 
@@ -560,7 +525,7 @@ export function getSelfContainedScriptTag(): string {
 export function renderInlineAnchorHtml(selectedHtmlOrText: string, note: StickyNotePayload): string {
   const safeId = escapeHtmlAttr(note.id);
   const safeBadge = escapeHtmlText(note.badgeTitle.replace(/^📌\s*/, ''));
-  return `<mark class="pa-highlight" data-note="${safeId}">${selectedHtmlOrText}</mark><button type="button" class="note-ref pa-note-ref" data-note="${safeId}" aria-expanded="false">📌 ${safeBadge} <span class="note-arrow">▾</span></button>`;
+  return `<mark class="pa-highlight" data-note="${safeId}">${selectedHtmlOrText}</mark><button type="button" class="pa-note-ref" data-note="${safeId}" aria-expanded="false">📌 ${safeBadge} <span class="note-arrow">▾</span></button>`;
 }
 
 export function renderStickyNoteCardHtml(note: StickyNotePayload, defaultTheme: NoteTheme = 'amber'): string {

@@ -527,6 +527,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           body: JSON.stringify({ dialogId: msg.dialogId })
         });
       }
+      case 'bridge:getActiveTurns': {
+        return await bridgeFetch('/api/chat/active', { method: 'GET' });
+      }
       case 'bridge:testProxy': {
         return await bridgeFetch('/api/proxy/test', {
           method: 'POST',

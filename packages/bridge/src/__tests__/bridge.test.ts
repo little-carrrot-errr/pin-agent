@@ -14,6 +14,11 @@ import {
   resolveEffectiveModelAndEffort
 } from '../model-catalog.js';
 import {
+  compactPathsInText,
+  compactSourceReference,
+  resolveSourceBadgeToRepoFile
+} from '../path-compactor.js';
+import {
   buildShellWrappedSpawn,
   resolveProxyForAgent
 } from '../proxy.js';
@@ -109,6 +114,7 @@ describe('Multi-CLI invocation & stream parser', () => {
       'conv-123'
     );
     expect(agy.args).toEqual([
+      '--no-server',
       '--output-format=stream-json',
       '--disable-slash-commands',
       '--add-dir',
@@ -372,6 +378,25 @@ describe('Multi-CLI invocation & stream parser', () => {
       deniedState
     );
     expect(deniedResultEv[0]?.type).toBe('error');
+
+    // Verify `step_type === "error_message"` is emitted as an `error` event and NEVER misclassified as `tool`!
+    const errStepState: StreamParserState = { emittedIncrementalDelta: false, fullText: '' };
+    const errStepEvents = parseCliOutputLine(
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          step_index: 3,
+          state: 'DONE',
+          step_type: 'error_message',
+          error_message: 'failed to construct executor: transient proxy error'
+        }
+      }),
+      errStepState
+    );
+    expect(errStepEvents.some((e) => e.type === 'tool')).toBe(false);
+    expect(errStepEvents).toEqual([
+      { type: 'error', message: 'failed to construct executor: transient proxy error' }
+    ]);
   });
 });
 
@@ -475,9 +500,55 @@ describe('Surgical HTML patcher & self-contained runtime injection', () => {
     expect(patched).toContain('class="pa-diagram-pins"');
     expect(patched).toContain('id="note-svg-1"');
 
+    //Cleaned SVG test end
     const cleaned = applyNotePatchToHtmlString(patched, svgNote, 'delete');
     expect(cleaned).not.toContain('id="note-svg-1"');
     expect(cleaned).not.toContain('pa-diagram-pins');
+  });
+
+  it('keeps sticky notes strictly inside <div class="qa-layer"> without escaping into next chapter <h2> and avoids legacy .note-ref collision', () => {
+    const qaLayerHtml = `<!DOCTYPE html>
+<html>
+<head><title>QA Layer Test</title></head>
+<body>
+  <section id="b7">
+    <details class="qa-item" open>
+      <summary class="qa-q">B7 追问 3：分布式锁续期原理</summary>
+      <div class="qa-a">
+        <div class="qa-layer l2"><strong>L2 源码实锤：</strong>Watchdog 默认每隔 10 秒检查当前线程是否仍持有锁并自动延长过期时间。</div>
+      </div>
+    </details>
+  </section>
+  <section id="b8">
+    <h2>B8 · 分布式事务与最终一致性</h2>
+    <p>下一章内容</p>
+  </section>
+</body>
+</html>`;
+
+    const qaNote: StickyNotePayload = {
+      ...sampleNote,
+      id: 'note-qa-layer-1',
+      badgeTitle: 'Watchdog 10s 续期',
+      anchor: {
+        exact: 'Watchdog 默认每隔 10 秒检查当前线程是否仍持有锁',
+        prefix: '',
+        suffix: ''
+      }
+    };
+
+    const patched = applyNotePatchToHtmlString(qaNote ? qaLayerHtml : '', qaNote, 'insert', 'amber');
+    const cardIdx = patched.indexOf('id="note-qa-layer-1"');
+    const detailsCloseIdx = patched.indexOf('</details>');
+    const b8HeadingIdx = patched.indexOf('<h2>B8 · 分布式事务');
+
+    expect(cardIdx).toBeGreaterThan(0);
+    // Sticky note card MUST sit inside <div class="qa-layer l2"> BEFORE </details> and BEFORE <h2>B8!
+    expect(cardIdx).toBeLessThan(detailsCloseIdx);
+    expect(cardIdx).toBeLessThan(b8HeadingIdx);
+    // Trigger button MUST use isolated `class="pa-note-ref"` (not `class="note-ref pa-note-ref"`)
+    expect(patched).toContain('class="pa-note-ref" data-note="note-qa-layer-1"');
+    expect(patched).not.toContain('class="note-ref pa-note-ref"');
   });
 });
 
@@ -610,9 +681,14 @@ describe('Model & thinking effort discovery, Finder workspace registration & CLI
       false,
       r1
     );
+    expect(invAgy.args).toContain('--no-server');
     expect(invAgy.args).toContain('--model=gemini-4-neon-xhigh');
     expect(invAgy.args).toContain('--resume=conv-99');
     expect(invAgy.args.some((a) => a.startsWith('--effort'))).toBe(false);
+
+    // 1b. Leaving both Model and Effort on 'default' still passes explicit default `--model=gemini-4-carbon-high` to `agy`!
+    const rDef = resolveEffectiveModelAndEffort(agyCatalog, agyAgent, 'default', 'default');
+    expect(rDef).toEqual({ modelArg: 'gemini-4-carbon-high' });
 
     // 2. Keeping model on CLI default ('Gemini Carbon (High)') and changing only effort to 'low' -> `gemini-4-carbon-low`
     const r2 = resolveEffectiveModelAndEffort(agyCatalog, agyAgent, 'default', 'low');
@@ -737,6 +813,127 @@ describe('Model & thinking effort discovery, Finder workspace registration & CLI
       expect(loadedTurns[1].text).toContain('CLOSE_WAIT');
     } finally {
       await fs.rm(tmpHome, { recursive: true, force: true }).catch(() => {});
+      process.env.PIN_AGENT_HOME = prevHome;
+    }
+  });
+});
+
+describe('Concise path compactor, fuzzy IDE badge resolver & active turns API (v0.6.0)', () => {
+  it('compacts absolute/file:// JVM and non-JVM paths into pkg.ClassName:line or short relative paths', () => {
+    const ws = ['/Users/demo/projects/agent-platform'];
+
+    // 1. Deep Java path with file:// and #L range -> concise `gateway.config.AgentConnectWebSocketConfig:142-168`
+    expect(
+      compactSourceReference(
+        'file:///Users/demo/projects/agent-platform/gateway-service/src/main/java/com/acme/agent/gateway/config/AgentConnectWebSocketConfig.java#L142-L168',
+        ws
+      )
+    ).toBe('agent.gateway.config.AgentConnectWebSocketConfig:142-168');
+
+    // 2. Non-JVM file inside workspace -> relative path with line range
+    expect(
+      compactSourceReference(
+        '/Users/demo/projects/agent-platform/starter/pom.xml:58-76',
+        ws
+      )
+    ).toBe('starter/pom.xml:58-76');
+
+    // 3. Unbound home-directory absolute path still strips `/Users/<user>/...`
+    expect(
+      compactSourceReference(
+        '/Users/someone/repos/my-app/src/main/kotlin/io/corp/billing/core/InvoiceEngine.kt:88',
+        []
+      )
+    ).toBe('billing.core.InvoiceEngine:88');
+
+    // 4. Rewrites Markdown file:// links and raw /Users/... paths inside prose
+    const rawMd =
+      '详见 [AgentConnectWebSocketConfig.java](file:///Users/demo/projects/agent-platform/gateway-service/src/main/java/com/acme/agent/gateway/config/AgentConnectWebSocketConfig.java#L142) 与 /Users/demo/projects/agent-platform/starter/pom.xml:58。';
+    const compactedMd = compactPathsInText(rawMd, ws);
+    expect(compactedMd).not.toContain('/Users/');
+    expect(compactedMd).not.toContain('file://');
+    expect(compactedMd).toContain('`agent.gateway.config.AgentConnectWebSocketConfig:142`');
+    expect(compactedMd).toContain('starter/pom.xml:58');
+
+    const mdLinksHtml = simpleMarkdownToHtml(
+      '参考 [FrameDecoder.java](file:///Users/demo/projects/app/src/main/java/com/acme/ws/FrameDecoder.java#L88) 与 [RFC 6455](https://datatracker.ietf.org/doc/html/rfc6455)'
+    );
+    expect(mdLinksHtml).not.toContain('file://');
+    expect(mdLinksHtml).toContain('<code>com.acme.ws.FrameDecoder:88</code>');
+    expect(mdLinksHtml).toContain('<a href="https://datatracker.ietf.org/doc/html/rfc6455"');
+  });
+
+  it('resolves compacted pkg.ClassName:line and short relative badges back to exact repo files & sanitizes HTML notes', async () => {
+    const tmpRepo = `/tmp/pin-agent-compactor-${Date.now()}`;
+    const javaDir = `${tmpRepo}/gateway/src/main/java/com/acme/agent/gateway/config`;
+    const cfgDir = `${tmpRepo}/starter`;
+    await fs.mkdir(javaDir, { recursive: true });
+    await fs.mkdir(cfgDir, { recursive: true });
+    const javaFile = `${javaDir}/AgentConnectWebSocketConfig.java`;
+    const pomFile = `${cfgDir}/pom.xml`;
+    await fs.writeFile(javaFile, 'package com.acme.agent.gateway.config;\npublic class AgentConnectWebSocketConfig {}\n', 'utf8');
+    await fs.writeFile(pomFile, '<project></project>\n', 'utf8');
+
+    try {
+      const hitJava = await resolveSourceBadgeToRepoFile(
+        tmpRepo,
+        'gateway.config.AgentConnectWebSocketConfig:142'
+      );
+      expect(hitJava).not.toBeNull();
+      expect(hitJava?.absTarget.endsWith('/AgentConnectWebSocketConfig.java')).toBe(true);
+      expect(hitJava?.line).toBe(142);
+
+      const hitPom = await resolveSourceBadgeToRepoFile(tmpRepo, 'starter/pom.xml:58');
+      expect(hitPom).not.toBeNull();
+      expect(hitPom?.absTarget.endsWith('/starter/pom.xml')).toBe(true);
+      expect(hitPom?.line).toBe(58);
+
+      // HTML patcher automatically compacts accidental absolute paths in note.sourceBadge and bodyHtml
+      const dirtyNote: StickyNotePayload = {
+        id: 'note-clean-path',
+        badgeTitle: 'WebSocket 水位防线',
+        cardTitle: 'WebSocket 高低水位线配置',
+        sourceBadge:
+          '/Users/demo/projects/agent-platform/gateway/src/main/java/com/acme/agent/gateway/config/AgentConnectWebSocketConfig.java:142',
+        leadHtml: '详见 /Users/demo/projects/agent-platform/starter/pom.xml:58',
+        bodyHtml:
+          '<p>核心类 [AgentConnectWebSocketConfig.java](file:///Users/demo/projects/agent-platform/gateway/src/main/java/com/acme/agent/gateway/config/AgentConnectWebSocketConfig.java#L142)</p>',
+        anchor: { exact: 'WebSocket 高低水位线', prefix: '', suffix: '' },
+        agentId: 'agy',
+        createdAt: '2026-12-27T00:00:00Z',
+        updatedAt: '2026-12-27T00:00:00Z'
+      };
+      const patched = applyNotePatchToHtmlString(
+        '<!DOCTYPE html><html><head></head><body><p>测试 WebSocket 高低水位线 防护。</p></body></html>',
+        dirtyNote,
+        'insert',
+        'amber'
+      );
+      expect(patched).not.toContain('/Users/demo');
+      expect(patched).toContain('agent.gateway.config.AgentConnectWebSocketConfig:142');
+      expect(patched).toContain('starter/pom.xml:58');
+    } finally {
+      await fs.rm(tmpRepo, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it('exposes GET /api/chat/active for multi-conversation live stream tracking', async () => {
+    const prevHome = process.env.PIN_AGENT_HOME;
+    process.env.PIN_AGENT_HOME = `/tmp/pin-agent-active-${Date.now()}`;
+    const handle = await startBridgeServer({ port: 0 });
+    try {
+      const resp = await fetch(`http://${handle.host}:${handle.port}/api/chat/active`, {
+        headers: {
+          'X-Pin-Agent-Client': 'extension',
+          'X-Pin-Agent-Extension-Id': 'abcdefghijklmnopabcdefghijklmnop'
+        }
+      });
+      expect(resp.status).toBe(200);
+      const body = (await resp.json()) as { ok: boolean; turns: unknown[] };
+      expect(body.ok).toBe(true);
+      expect(Array.isArray(body.turns)).toBe(true);
+    } finally {
+      await handle.close();
       process.env.PIN_AGENT_HOME = prevHome;
     }
   });

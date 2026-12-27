@@ -89,32 +89,45 @@ interface TurnItem {
   error?: string;
 }
 
+interface ConversationThread {
+  threadId: string;
+  dialogId: string;
+  agentId: string;
+  sessionId?: string;
+  title: string;
+  workspaceAlias: string;
+  editingNoteId?: string;
+  followupTitle?: string;
+  turns: TurnItem[];
+  streaming: boolean;
+  updatedAt: number;
+}
+
 interface PerAgentModelPref {
   modelOverride: string;
   effortOverride: string;
 }
 
-interface PersistedDialogSnapshot {
-  dialogId: string;
-  sessionId?: string;
-  resumedSessionTitle?: string;
+interface PersistedMultiThreadsSnapshot {
+  activeThreadId: string;
   selectedAgentId: string;
   proxyOverride: AgentProxyMode;
   selectedRepoAlias: string;
   readOnlyMode: boolean;
-  editingNoteId?: string;
-  followupTitle?: string;
   targetFileUrl?: string;
   targetPageTitle?: string;
   targetSectionHeading?: string;
   activeAnchor?: TextQuoteAnchor | null;
-  turns: TurnItem[];
+  threads: ConversationThread[];
   updatedAt: number;
 }
 
-const DIALOG_STORAGE_KEY = 'pinAgentActiveDialogState';
+const MULTI_THREADS_STORAGE_KEY = 'pinAgentMultiThreadsState';
+const LEGACY_DIALOG_STORAGE_KEY = 'pinAgentActiveDialogState';
 
 const tabChat = document.getElementById('tabChat') as HTMLButtonElement;
+const tabThreads = document.getElementById('tabThreads') as HTMLButtonElement;
+const threadsStreamBadge = document.getElementById('threadsStreamBadge') as HTMLSpanElement;
 const tabLogs = document.getElementById('tabLogs') as HTMLButtonElement;
 const connDot = document.getElementById('connDot') as HTMLSpanElement;
 const connText = document.getElementById('connText') as HTMLSpanElement;
@@ -129,6 +142,14 @@ const btnSettings = document.getElementById('btnSettings') as HTMLButtonElement;
 const chatStage = document.getElementById('chatStage') as HTMLDivElement;
 const chatView = document.getElementById('chatView') as HTMLElement;
 const btnScrollBottom = document.getElementById('btnScrollBottom') as HTMLButtonElement;
+
+const threadsView = document.getElementById('threadsView') as HTMLElement;
+const threadsSearchInput = document.getElementById('threadsSearchInput') as HTMLInputElement;
+const btnThreadsRefresh = document.getElementById('btnThreadsRefresh') as HTMLButtonElement;
+const btnScopeCurrentDir = document.getElementById('btnScopeCurrentDir') as HTMLButtonElement;
+const btnScopeAllDirs = document.getElementById('btnScopeAllDirs') as HTMLButtonElement;
+const btnThreadsNewChat = document.getElementById('btnThreadsNewChat') as HTMLButtonElement;
+const threadsScroll = document.getElementById('threadsScroll') as HTMLDivElement;
 
 const logView = document.getElementById('logView') as HTMLElement;
 const logStream = document.getElementById('logStream') as HTMLDivElement;
@@ -186,7 +207,13 @@ function newUid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-let currentDialogId = newUid('dlg');
+// ============================================================================
+// Concurrent Multi-Conversation Thread Store (Zero stream loss when switching!)
+// ============================================================================
+const threadsById = new Map<string, ConversationThread>();
+const streamAbortsByThreadId = new Map<string, AbortController>();
+let activeThreadId = '';
+
 let selectedAgentId = 'agy';
 let selectedModelOverride = 'default';
 let selectedEffortOverride = 'default';
@@ -195,11 +222,12 @@ let selectedRepoAlias = '';
 let readOnlyMode = true;
 let hasExplicitReadOnlyPref = false;
 let includeAllDirsInHistory = false;
+let activeMainTab: 'chat' | 'threads' | 'logs' = 'chat';
 let logFilter: 'all' | 'err' | 'tool' = 'all';
-let sessionId: string | undefined;
-let resumedSessionTitle = '';
-let editingNoteId: string | undefined;
-let followupTitle = '';
+
+let cachedRemoteSessions: CliSessionSummary[] = [];
+let cachedActiveWorkdirLabel = '';
+let loadingRemoteSessions = false;
 
 let targetTabId: number | undefined;
 let targetFileUrl = '';
@@ -212,13 +240,10 @@ let stagedImages: StagedImageItem[] = [];
 
 const MAX_STAGED_IMAGES = 4;
 
-let turns: TurnItem[] = [];
 let cliLogs: { cls: string; text: string }[] = [];
-let isStreaming = false;
-let activeStreamAbort: AbortController | null = null;
 let persistTimer: number | null = null;
 
-// Smart Sticky-Bottom Scroll State (Never resets or fights user scroll!)
+// Smart Sticky-Bottom Scroll State
 let isPinnedToBottom = true;
 let programmaticScrollInFlight = false;
 
@@ -229,7 +254,6 @@ const PROXY_LABELS: Record<AgentProxyMode, string> = {
   custom: '独立代理'
 };
 
-// Crisp ChatGPT / Antigravity Inline SVGs
 const ICON_SPARKLES = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4M22 5h-4"/></svg>`;
 const ICON_FILE = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>`;
 const ICON_TERMINAL = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><polyline points="7 9 10 12 7 15"/><line x1="12" y1="15" x2="16" y2="15"/></svg>`;
@@ -241,6 +265,205 @@ const SEND_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" st
 const STOP_ICON = `<svg viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>`;
 const LOCK_CLOSED_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
 const EDIT_HTML_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
+
+// ============================================================================
+// Client-Side Path Compactor (Compacts `/Users/...` & `file:///...` to `pkg.Class:line` live!)
+// ============================================================================
+
+function compactDisplaySourceRef(rawInput: string): string {
+  let raw = rawInput.trim();
+  if (!raw) return '';
+
+  let lineSuffix = '';
+  const hashLine = raw.match(/#L(\d+)(?:-L?(\d+))?$/i);
+  if (hashLine) {
+    lineSuffix = hashLine[2] ? `:${hashLine[1]}-${hashLine[2]}` : `:${hashLine[1]}`;
+    raw = raw.slice(0, hashLine.index);
+  } else {
+    const colonLine = raw.match(/:(\d+(?:-\d+)?)(?::\d+)?$/);
+    if (colonLine) {
+      lineSuffix = `:${colonLine[1]}`;
+      raw = raw.slice(0, colonLine.index);
+    }
+  }
+
+  if (raw.startsWith('file://')) {
+    try {
+      raw = decodeURIComponent(new URL(raw).pathname);
+    } catch {
+      raw = raw.replace(/^file:\/\//i, '');
+    }
+  }
+
+  let norm = raw.replace(/\\/g, '/').trim();
+  norm = norm
+    .replace(
+      /^\/(?:Users|home)\/[^/]+\/(?:(?:projects|repos|workspace|workspaces|code|src|git|dev|work|Documents|Desktop)\/[^/]+\/)?/i,
+      ''
+    )
+    .replace(/^[a-zA-Z]:\/Users\/[^/]+\/(?:[^/]+\/)?/i, '');
+
+  const jvmMatch = norm.match(
+    /(?:^|\/)src\/(?:main|test)\/(?:java|kotlin|scala|groovy)\/(.+)\/([^/]+)\.(java|kt|scala|groovy)$/i
+  );
+  if (jvmMatch) {
+    const pkgParts = jvmMatch[1].split('/').filter(Boolean);
+    const className = jvmMatch[2];
+    let concise = pkgParts;
+    if (pkgParts.length >= 4 && /^(?:com|org|net|cn|io)$/i.test(pkgParts[0])) {
+      concise = pkgParts.slice(2);
+    }
+    if (concise.length > 3) concise = concise.slice(-2);
+    return `${concise.length ? concise.join('.') + '.' : ''}${className}${lineSuffix}`;
+  }
+
+  const segs = norm.replace(/^\/+/, '').split('/').filter(Boolean);
+  if (segs.length > 3) {
+    const trimmed = segs[0] === 'packages' || segs[0] === 'apps' ? segs.slice(1) : segs;
+    return `${(trimmed.length > 3 ? trimmed.slice(-3) : trimmed).join('/')}${lineSuffix}`;
+  }
+  return `${segs.join('/')}${lineSuffix}`;
+}
+
+function compactDisplayPathsInText(text: string): string {
+  if (!text) return text;
+  let out = text.replace(/\[([^\]]+)\]\((file:\/\/[^)\s]+)\)/g, (_m, label: string, uri: string) => {
+    const compacted = compactDisplaySourceRef(uri);
+    if (!/:\d+/.test(compacted)) {
+      const lm = label.match(/:(\d+(?:-\d+)?)$/);
+      if (lm) return `\`${compacted}:${lm[1]}\``;
+    }
+    return `\`${compacted}\``;
+  });
+  out = out.replace(/file:\/\/\/[^\s)`"<>'\]]+/g, (u) => compactDisplaySourceRef(u));
+  out = out.replace(
+    /(?<![A-Za-z0-9_:/])(\/(?:Users|home|private\/var)\/[^\s)`"<>'\]:]+(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)?)/g,
+    (m) => compactDisplaySourceRef(m)
+  );
+  return out;
+}
+
+// ============================================================================
+// Thread Lifecycle Helpers
+// ============================================================================
+
+function createBlankThread(opts?: {
+  agentId?: string;
+  sessionId?: string;
+  title?: string;
+  workspaceAlias?: string;
+  editingNoteId?: string;
+  followupTitle?: string;
+}): ConversationThread {
+  const thread: ConversationThread = {
+    threadId: newUid('thr'),
+    dialogId: newUid('dlg'),
+    agentId: opts?.agentId || selectedAgentId,
+    sessionId: opts?.sessionId,
+    title: opts?.title || '新对话',
+    workspaceAlias: opts?.workspaceAlias !== undefined ? opts.workspaceAlias : selectedRepoAlias,
+    editingNoteId: opts?.editingNoteId,
+    followupTitle: opts?.followupTitle,
+    turns: [],
+    streaming: false,
+    updatedAt: Date.now()
+  };
+  threadsById.set(thread.threadId, thread);
+  return thread;
+}
+
+function getActiveThread(): ConversationThread {
+  const hit = threadsById.get(activeThreadId);
+  if (hit) return hit;
+  const first = threadsById.values().next().value as ConversationThread | undefined;
+  if (first) {
+    activeThreadId = first.threadId;
+    return first;
+  }
+  const created = createBlankThread();
+  activeThreadId = created.threadId;
+  return created;
+}
+
+function countStreamingThreads(): number {
+  let n = 0;
+  for (const thr of threadsById.values()) {
+    if (thr.streaming) n++;
+  }
+  return n;
+}
+
+function updateStreamingBadgesAndSendButton(): void {
+  const cur = getActiveThread();
+  btnSend.classList.toggle('stop', cur.streaming);
+  btnSend.title = cur.streaming ? '停止当前对话生成' : '发送 (Enter)';
+  btnSend.innerHTML = cur.streaming ? STOP_ICON : SEND_ICON;
+
+  const totalStreaming = countStreamingThreads();
+  if (totalStreaming > 0) {
+    threadsStreamBadge.style.display = 'inline-flex';
+    threadsStreamBadge.textContent = `${totalStreaming} ⟳`;
+  } else {
+    threadsStreamBadge.style.display = 'none';
+  }
+}
+
+function switchToMainTab(tab: 'chat' | 'threads' | 'logs'): void {
+  activeMainTab = tab;
+  tabChat.classList.toggle('active', tab === 'chat');
+  tabThreads.classList.toggle('active', tab === 'threads');
+  tabLogs.classList.toggle('active', tab === 'logs');
+
+  chatStage.classList.toggle('hidden', tab !== 'chat');
+  threadsView.classList.toggle('active', tab === 'threads');
+  logView.classList.toggle('active', tab === 'logs');
+
+  if (tab === 'chat') {
+    syncScrollBottomButtonVisibility();
+  } else if (tab === 'threads') {
+    renderThreadsListView();
+    void fetchRemoteCliSessionsList(false);
+  } else if (tab === 'logs') {
+    renderLogs();
+  }
+}
+
+function switchActiveThread(threadId: string, switchToChatView = true): void {
+  const target = threadsById.get(threadId);
+  if (!target) return;
+  activeThreadId = target.threadId;
+
+  if (target.agentId && target.agentId !== selectedAgentId) {
+    selectedAgentId = target.agentId;
+    loadSavedModelPrefForCurrentAgent();
+    void refreshModelCatalogForCurrentAgent(false);
+  }
+  if (target.workspaceAlias !== undefined && target.workspaceAlias !== '') {
+    selectedRepoAlias = target.workspaceAlias;
+  }
+
+  connText.textContent = target.streaming
+    ? '流式输出中...'
+    : target.sessionId
+      ? `续聊 #${target.sessionId.slice(0, 6)}`
+      : '已就绪';
+
+  syncPillLabels();
+  updateStreamingBadgesAndSendButton();
+  schedulePersistDialogState(true);
+
+  if (switchToChatView) {
+    switchToMainTab('chat');
+  }
+  renderFullTimeline(true);
+  if (activeMainTab === 'threads') {
+    renderThreadsListView();
+  }
+}
+
+// ============================================================================
+// Smart Sticky-Bottom Scroll Controller
+// ============================================================================
 
 function computeDistanceFromBottom(): number {
   return Math.max(0, chatView.scrollHeight - chatView.scrollTop - chatView.clientHeight);
@@ -262,7 +485,6 @@ chatView.addEventListener(
   { passive: true }
 );
 
-// Instant detach when user flicks mouse wheel or trackpad upward!
 chatView.addEventListener(
   'wheel',
   (e) => {
@@ -281,6 +503,7 @@ btnScrollBottom.addEventListener('click', () => {
 });
 
 function maybeAutoScrollChat(force = false): void {
+  if (activeMainTab !== 'chat') return;
   if (force || isPinnedToBottom) {
     isPinnedToBottom = true;
     programmaticScrollInFlight = true;
@@ -294,7 +517,6 @@ function maybeAutoScrollChat(force = false): void {
   }
 }
 
-// 1-Click Code Block Copy via Event Delegation
 chatView.addEventListener('click', (e) => {
   const target = (e.target as HTMLElement | null)?.closest('.code-copy-btn') as HTMLButtonElement | null;
   if (!target) return;
@@ -347,13 +569,18 @@ function ensureTurnSegments(t: TurnItem): TimelineSegment[] {
   return segs;
 }
 
+// ============================================================================
+// Initialization & Persistence
+// ============================================================================
+
 async function init(): Promise<void> {
   const stored = await chrome.storage.local.get([
     'uiTheme',
     'lastRepoAlias',
     'userReadOnlyPref',
     'perAgentModelPrefs',
-    DIALOG_STORAGE_KEY
+    MULTI_THREADS_STORAGE_KEY,
+    LEGACY_DIALOG_STORAGE_KEY
   ]);
   document.documentElement.dataset.theme = stored.uiTheme === 'dark' ? 'dark' : 'light';
   if (stored.lastRepoAlias) selectedRepoAlias = String(stored.lastRepoAlias);
@@ -365,37 +592,71 @@ async function init(): Promise<void> {
     perAgentModelPrefs = stored.perAgentModelPrefs as Record<string, PerAgentModelPref>;
   }
 
-  let restoredStreamingDialogId: string | null = null;
-  const savedDialog = stored[DIALOG_STORAGE_KEY] as PersistedDialogSnapshot | undefined;
-  if (savedDialog && savedDialog.dialogId && Array.isArray(savedDialog.turns)) {
-    currentDialogId = savedDialog.dialogId;
-    sessionId = savedDialog.sessionId;
-    resumedSessionTitle = savedDialog.resumedSessionTitle || '';
-    selectedAgentId = savedDialog.selectedAgentId || selectedAgentId;
-    proxyOverride = savedDialog.proxyOverride || proxyOverride;
-    if (savedDialog.selectedRepoAlias !== undefined) {
-      selectedRepoAlias = savedDialog.selectedRepoAlias;
+  let savedTimestamp = 0;
+  const multiSaved = stored[MULTI_THREADS_STORAGE_KEY] as PersistedMultiThreadsSnapshot | undefined;
+  if (multiSaved && Array.isArray(multiSaved.threads) && multiSaved.threads.length > 0) {
+    savedTimestamp = multiSaved.updatedAt || 0;
+    selectedAgentId = multiSaved.selectedAgentId || selectedAgentId;
+    proxyOverride = multiSaved.proxyOverride || proxyOverride;
+    if (multiSaved.selectedRepoAlias !== undefined) {
+      selectedRepoAlias = multiSaved.selectedRepoAlias;
     }
-    if (typeof savedDialog.readOnlyMode === 'boolean') {
-      readOnlyMode = savedDialog.readOnlyMode;
+    if (typeof multiSaved.readOnlyMode === 'boolean') {
+      readOnlyMode = multiSaved.readOnlyMode;
       hasExplicitReadOnlyPref = true;
     }
-    editingNoteId = savedDialog.editingNoteId;
-    followupTitle = savedDialog.followupTitle || '';
-    targetFileUrl = savedDialog.targetFileUrl || '';
-    targetPageTitle = savedDialog.targetPageTitle || '';
-    targetSectionHeading = savedDialog.targetSectionHeading || '';
-    activeAnchor = savedDialog.activeAnchor || null;
-    turns = savedDialog.turns.map((t) => {
+    targetFileUrl = multiSaved.targetFileUrl || '';
+    targetPageTitle = multiSaved.targetPageTitle || '';
+    targetSectionHeading = multiSaved.targetSectionHeading || '';
+    activeAnchor = multiSaved.activeAnchor || null;
+
+    for (const rawThr of multiSaved.threads) {
+      rawThr.turns = (rawThr.turns || []).map((t) => {
+        if (!t.id) t.id = newUid('turn');
+        if (t.role === 'assistant') ensureTurnSegments(t);
+        return t;
+      });
+      threadsById.set(rawThr.threadId, rawThr);
+    }
+    activeThreadId = threadsById.has(multiSaved.activeThreadId)
+      ? multiSaved.activeThreadId
+      : multiSaved.threads[0].threadId;
+  } else if (stored[LEGACY_DIALOG_STORAGE_KEY]) {
+    // Smooth upgrade migration from v0.5 single-dialog storage
+    const leg = stored[LEGACY_DIALOG_STORAGE_KEY] as any;
+    savedTimestamp = leg.updatedAt || 0;
+    selectedAgentId = leg.selectedAgentId || selectedAgentId;
+    proxyOverride = leg.proxyOverride || proxyOverride;
+    if (leg.selectedRepoAlias !== undefined) selectedRepoAlias = leg.selectedRepoAlias;
+    if (typeof leg.readOnlyMode === 'boolean') {
+      readOnlyMode = leg.readOnlyMode;
+      hasExplicitReadOnlyPref = true;
+    }
+    activeAnchor = leg.activeAnchor || null;
+    const migratedTurns = (Array.isArray(leg.turns) ? leg.turns : []).map((t: TurnItem) => {
       if (!t.id) t.id = newUid('turn');
       if (t.role === 'assistant') ensureTurnSegments(t);
       return t;
     });
-
-    const lastTurn = turns[turns.length - 1];
-    if (lastTurn && lastTurn.role === 'assistant' && lastTurn.streaming) {
-      restoredStreamingDialogId = currentDialogId;
-    }
+    const lastTurn = migratedTurns[migratedTurns.length - 1];
+    const thr: ConversationThread = {
+      threadId: newUid('thr'),
+      dialogId: leg.dialogId || newUid('dlg'),
+      agentId: selectedAgentId,
+      sessionId: leg.sessionId,
+      title: leg.resumedSessionTitle || migratedTurns.find((x: TurnItem) => x.role === 'user')?.text?.slice(0, 48) || '对话',
+      workspaceAlias: selectedRepoAlias,
+      editingNoteId: leg.editingNoteId,
+      followupTitle: leg.followupTitle,
+      turns: migratedTurns,
+      streaming: Boolean(lastTurn?.role === 'assistant' && lastTurn?.streaming),
+      updatedAt: savedTimestamp || Date.now()
+    };
+    threadsById.set(thr.threadId, thr);
+    activeThreadId = thr.threadId;
+  } else {
+    const initial = createBlankThread();
+    activeThreadId = initial.threadId;
   }
 
   loadSavedModelPrefForCurrentAgent();
@@ -408,8 +669,8 @@ async function init(): Promise<void> {
     const incoming = ctxRes.context as ActivePageSelectionContext;
     if (
       incoming.followup ||
-      !savedDialog?.updatedAt ||
-      (incoming.updatedAt && incoming.updatedAt > savedDialog.updatedAt)
+      !savedTimestamp ||
+      (incoming.updatedAt && incoming.updatedAt > savedTimestamp)
     ) {
       applyIncomingContext(incoming);
     }
@@ -432,10 +693,12 @@ async function init(): Promise<void> {
   }
 
   syncPillLabels();
+  updateStreamingBadgesAndSendButton();
   renderFullTimeline(true);
 
-  if (restoredStreamingDialogId && bridgeOnline) {
-    void reattachBackgroundTurnIfAny(restoredStreamingDialogId);
+  // Re-attach ALL threads that were streaming in the background while Side Panel was collapsed!
+  if (bridgeOnline) {
+    void reattachAllActiveBridgeStreams();
   }
 }
 
@@ -485,35 +748,40 @@ async function flushDialogStateNow(): Promise<void> {
     persistTimer = null;
   }
   try {
-    const recentTurns = turns.slice(-40);
-    const compactTurns: TurnItem[] = await Promise.all(
-      recentTurns.map(async (t) => ({
-        ...t,
-        retryPayload: t.retryPayload ? { ...t.retryPayload, images: undefined } : undefined,
-        attachedImages: t.attachedImages
-          ? await Promise.all(t.attachedImages.map((im) => compactImageForStorage(im)))
-          : undefined
+    const sortedThreads = Array.from(threadsById.values())
+      .filter((thr) => thr.threadId === activeThreadId || thr.turns.length > 0 || thr.sessionId || thr.streaming)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 14);
+
+    const compactThreads: ConversationThread[] = await Promise.all(
+      sortedThreads.map(async (thr) => ({
+        ...thr,
+        turns: await Promise.all(
+          thr.turns.slice(-36).map(async (t) => ({
+            ...t,
+            retryPayload: t.retryPayload ? { ...t.retryPayload, images: undefined } : undefined,
+            attachedImages: t.attachedImages
+              ? await Promise.all(t.attachedImages.map((im) => compactImageForStorage(im)))
+              : undefined
+          }))
+        )
       }))
     );
 
-    const snapshot: PersistedDialogSnapshot = {
-      dialogId: currentDialogId,
-      sessionId,
-      resumedSessionTitle: resumedSessionTitle || undefined,
+    const snapshot: PersistedMultiThreadsSnapshot = {
+      activeThreadId,
       selectedAgentId,
       proxyOverride,
       selectedRepoAlias,
       readOnlyMode,
-      editingNoteId,
-      followupTitle: followupTitle || undefined,
       targetFileUrl,
       targetPageTitle,
       targetSectionHeading,
       activeAnchor,
-      turns: compactTurns,
+      threads: compactThreads,
       updatedAt: Date.now()
     };
-    await chrome.storage.local.set({ [DIALOG_STORAGE_KEY]: snapshot });
+    await chrome.storage.local.set({ [MULTI_THREADS_STORAGE_KEY]: snapshot });
   } catch {
     // ignore
   }
@@ -528,8 +796,350 @@ function schedulePersistDialogState(immediate = false): void {
   persistTimer = window.setTimeout(() => {
     persistTimer = null;
     void flushDialogStateNow();
-  }, 400);
+  }, 420);
 }
+
+// ============================================================================
+// Full-Height CLI Conversation List & Multi-Stream Switcher (`#threadsView`)
+// ============================================================================
+
+async function fetchRemoteCliSessionsList(forceSpinner = false): Promise<void> {
+  if (!bridgeOnline) return;
+  loadingRemoteSessions = true;
+  if (forceSpinner && activeMainTab === 'threads') {
+    renderThreadsListView();
+  }
+  try {
+    await syncActiveTab(false);
+    const res = await chrome.runtime.sendMessage({
+      type: 'bridge:listSessions',
+      agentId: selectedAgentId,
+      workspaceAlias: selectedRepoAlias,
+      htmlFilePath: targetFileUrl,
+      includeAllDirs: includeAllDirsInHistory
+    });
+    if (res?.ok) {
+      cachedRemoteSessions = Array.isArray(res.sessions)
+        ? (res.sessions as CliSessionSummary[])
+        : [];
+      cachedActiveWorkdirLabel = String(res.activeWorkdirLabel || '');
+    }
+  } catch {
+    // ignore
+  } finally {
+    loadingRemoteSessions = false;
+    if (activeMainTab === 'threads') {
+      renderThreadsListView();
+    }
+  }
+}
+
+async function openOrSwitchToCliSession(summary: CliSessionSummary): Promise<void> {
+  // 1. Check if this CLI session is ALREADY open in `threadsById` (maybe even streaming live!) -> 0ms instant switch!
+  for (const existing of threadsById.values()) {
+    if (existing.agentId === summary.agentId && existing.sessionId === summary.sessionId) {
+      switchActiveThread(existing.threadId, true);
+      promptInput.focus();
+      return;
+    }
+  }
+
+  // 2. Otherwise create a new dedicated ConversationThread for this historical CLI session (NEVER touches or aborts any other streaming thread!)
+  const newThr = createBlankThread({
+    agentId: summary.agentId,
+    sessionId: summary.sessionId,
+    title: summary.title,
+    workspaceAlias: selectedRepoAlias
+  });
+  switchActiveThread(newThr.threadId, true);
+  connText.textContent = `加载会话 #${summary.sessionId.slice(0, 6)}...`;
+
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: 'bridge:getSessionMessages',
+      agentId: summary.agentId,
+      sessionId: summary.sessionId
+    });
+    const historyTurns = Array.isArray(res?.turns)
+      ? (res.turns as CliSessionHistoryTurn[])
+      : [];
+
+    newThr.turns = historyTurns.map((ht) => {
+      const turn: TurnItem = {
+        id: newUid('turn'),
+        role: ht.role,
+        text: compactDisplayPathsInText(ht.text),
+        thoughts: ht.thoughts || '',
+        attachedExcerpt: ht.attachedExcerpt,
+        attachedAnchor: ht.attachedAnchor,
+        attachedSectionHeading: ht.attachedSectionHeading,
+        attachedFileUrl: ht.attachedFileUrl,
+        ranInReadOnly: readOnlyMode,
+        steps: []
+      };
+      if (turn.role === 'assistant') ensureTurnSegments(turn);
+      return turn;
+    });
+  } catch {
+    newThr.turns = [];
+  }
+
+  connText.textContent = `续聊 #${summary.sessionId.slice(0, 6)}`;
+  appendLog('meta', `已打开 [${summary.agentId}] 对话: ${summary.title} (session=${summary.sessionId})`);
+  schedulePersistDialogState(true);
+  if (activeThreadId === newThr.threadId) {
+    renderFullTimeline(true);
+    promptInput.focus();
+  }
+}
+
+function closeOpenThreadTab(threadId: string): void {
+  const thr = threadsById.get(threadId);
+  if (!thr) return;
+  if (thr.streaming) {
+    if (!confirm('该对话正在后台流式输出中，确定要停止生成并关闭此标签吗？')) {
+      return;
+    }
+    chrome.runtime
+      .sendMessage({ type: 'bridge:abortDialog', dialogId: thr.dialogId })
+      .catch(() => {});
+    streamAbortsByThreadId.get(threadId)?.abort();
+  }
+  chrome.runtime
+    .sendMessage({ type: 'bridge:closeDialog', dialogId: thr.dialogId })
+    .catch(() => {});
+  threadsById.delete(threadId);
+
+  if (activeThreadId === threadId) {
+    const next = Array.from(threadsById.values()).sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    if (next) {
+      switchActiveThread(next.threadId, false);
+    } else {
+      const blank = createBlankThread();
+      switchActiveThread(blank.threadId, false);
+    }
+  }
+  updateStreamingBadgesAndSendButton();
+  schedulePersistDialogState(true);
+  renderThreadsListView();
+}
+
+function renderThreadsListView(): void {
+  const kw = threadsSearchInput.value.trim().toLowerCase();
+  threadsScroll.innerHTML = '';
+
+  btnScopeCurrentDir.classList.toggle('active', !includeAllDirsInHistory);
+  btnScopeAllDirs.classList.toggle('active', includeAllDirsInHistory);
+
+  // 1. Open / Active / Streaming Threads Section
+  const openThreads = Array.from(threadsById.values())
+    .filter((thr) => thr.turns.length > 0 || thr.streaming || thr.sessionId || thr.threadId === activeThreadId)
+    .filter((thr) => {
+      if (!kw) return true;
+      const lastText = thr.turns[thr.turns.length - 1]?.text || '';
+      return (
+        thr.title.toLowerCase().includes(kw) ||
+        lastText.toLowerCase().includes(kw) ||
+        thr.agentId.toLowerCase().includes(kw)
+      );
+    })
+    .sort((a, b) => {
+      if (a.streaming !== b.streaming) return a.streaming ? -1 : 1;
+      return b.updatedAt - a.updatedAt;
+    });
+
+  if (openThreads.length > 0) {
+    const sec1 = document.createElement('div');
+    sec1.style.display = 'flex';
+    sec1.style.flexDirection = 'column';
+    sec1.style.gap = '6px';
+
+    const title1 = document.createElement('div');
+    title1.className = 'threads-sec-title';
+    title1.innerHTML = `<span>当前活跃窗口对话 (${openThreads.length})</span><span>点击自由切换 · 后台不断流</span>`;
+    sec1.appendChild(title1);
+
+    for (const thr of openThreads) {
+      const isCurrent = thr.threadId === activeThreadId;
+      const card = document.createElement('div');
+      card.className = `thread-item ${isCurrent ? 'current' : ''}`;
+
+      const lastTurn = thr.turns[thr.turns.length - 1];
+      const livePreview = thr.streaming
+        ? lastTurn?.text?.trim().slice(-70) || '正在后台思考并流式生成回答...'
+        : [...thr.turns].reverse().find((x) => x.text.trim())?.text.replace(/\s+/g, ' ').slice(0, 85) ||
+          '空白新对话';
+
+      const tags: string[] = [`<span class="thread-tag">&gt;_ ${escapeHtml(thr.agentId)}</span>`];
+      if (thr.streaming) {
+        tags.push(`<span class="thread-tag streaming"><span class="spinner" style="width:9px;height:9px;border-width:1.4px;"></span> 流式生成中</span>`);
+      }
+      if (isCurrent) {
+        tags.push(`<span class="thread-tag" style="color:var(--accent-ink);">当前查看 ✓</span>`);
+      }
+      if (thr.workspaceAlias) {
+        tags.push(
+          `<span class="thread-tag">📁 ${escapeHtml(thr.workspaceAlias === HTML_DIR_WORKSPACE_ALIAS ? 'HTML目录' : thr.workspaceAlias)}</span>`
+        );
+      }
+
+      card.innerHTML = `
+        <div class="thread-item-main">
+          <div class="thread-item-head">
+            <span class="thread-item-title">${escapeHtml(thr.title || '新对话')}</span>
+            <span class="thread-item-time">${escapeHtml(formatRelativeTime(new Date(thr.updatedAt).toISOString()))}</span>
+          </div>
+          <div class="thread-item-preview">${escapeHtml(livePreview)}</div>
+          <div class="thread-item-tags">${tags.join('')}</div>
+        </div>
+        ${
+          openThreads.length > 1 || thr.turns.length > 0
+            ? `<button type="button" class="thread-close-btn" title="关闭此会话窗口 (不删除 CLI 磁盘记录)">×</button>`
+            : ''
+        }
+      `;
+
+      card.addEventListener('click', (ev) => {
+        if ((ev.target as HTMLElement | null)?.closest('.thread-close-btn')) return;
+        switchActiveThread(thr.threadId, true);
+      });
+      card.querySelector('.thread-close-btn')?.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        closeOpenThreadTab(thr.threadId);
+      });
+
+      sec1.appendChild(card);
+    }
+    threadsScroll.appendChild(sec1);
+  }
+
+  // 2. CLI Disk Historical Conversations Section
+  const sec2 = document.createElement('div');
+  sec2.style.display = 'flex';
+  sec2.style.flexDirection = 'column';
+  sec2.style.gap = '6px';
+
+  const openSessionKeys = new Set(
+    Array.from(threadsById.values())
+      .filter((t) => t.sessionId)
+      .map((t) => `${t.agentId}::${t.sessionId}`)
+  );
+
+  const filteredRemote = cachedRemoteSessions
+    .filter((s) => !openSessionKeys.has(`${s.agentId}::${s.sessionId}`))
+    .filter((s) => {
+      if (!kw) return true;
+      return (
+        s.title.toLowerCase().includes(kw) ||
+        s.preview.toLowerCase().includes(kw) ||
+        (s.workspaceLabel || '').toLowerCase().includes(kw)
+      );
+    });
+
+  const dirHint = cachedActiveWorkdirLabel ? ` · ${cachedActiveWorkdirLabel}` : '';
+  const title2 = document.createElement('div');
+  title2.className = 'threads-sec-title';
+  title2.innerHTML = `<span>终端 ${escapeHtml(selectedAgentId)} 历史对话 (${filteredRemote.length})${escapeHtml(dirHint)}</span>`;
+  sec2.appendChild(title2);
+
+  if (loadingRemoteSessions && cachedRemoteSessions.length === 0) {
+    const loadingDiv = document.createElement('div');
+    loadingDiv.style.padding = '20px 10px';
+    loadingDiv.style.textAlign = 'center';
+    loadingDiv.style.color = 'var(--ink-muted)';
+    loadingDiv.style.fontSize = '12px';
+    loadingDiv.textContent = '正在检索本地 CLI 对话列表...';
+    sec2.appendChild(loadingDiv);
+  } else if (filteredRemote.length === 0) {
+    const emptyDiv = document.createElement('div');
+    emptyDiv.style.padding = '18px 12px';
+    emptyDiv.style.textAlign = 'center';
+    emptyDiv.style.color = 'var(--ink-muted)';
+    emptyDiv.style.fontSize = '12px';
+    emptyDiv.textContent = kw
+      ? '没有匹配该搜索词的 CLI 历史对话'
+      : '当前工作目录下暂无更多 CLI 历史对话（可点击上方「全部目录」查询全机对话）';
+    sec2.appendChild(emptyDiv);
+  } else {
+    for (const item of filteredRemote) {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'thread-item';
+
+      const tags: string[] = [`<span class="thread-tag">&gt;_ ${escapeHtml(item.agentId)}</span>`];
+      if (item.status === 'active') {
+        tags.push(`<span class="thread-tag streaming">终端运行中</span>`);
+      }
+      if (item.workspaceLabel) {
+        tags.push(`<span class="thread-tag">📁 ${escapeHtml(item.workspaceLabel)}</span>`);
+      }
+      if (item.stepCount) {
+        tags.push(`<span class="thread-tag">${item.stepCount} 步</span>`);
+      }
+
+      card.innerHTML = `
+        <div class="thread-item-main">
+          <div class="thread-item-head">
+            <span class="thread-item-title">${escapeHtml(item.title)}</span>
+            <span class="thread-item-time">${escapeHtml(formatRelativeTime(item.updatedAt))}</span>
+          </div>
+          ${
+            item.preview && item.preview !== item.title
+              ? `<div class="thread-item-preview">${escapeHtml(item.preview)}</div>`
+              : ''
+          }
+          <div class="thread-item-tags">${tags.join('')}</div>
+        </div>
+      `;
+      card.addEventListener('click', () => void openOrSwitchToCliSession(item));
+      sec2.appendChild(card);
+    }
+  }
+
+  threadsScroll.appendChild(sec2);
+}
+
+tabChat.addEventListener('click', () => switchToMainTab('chat'));
+tabThreads.addEventListener('click', () => switchToMainTab('threads'));
+tabLogs.addEventListener('click', () => switchToMainTab('logs'));
+btnHistory.addEventListener('click', () =>
+  switchToMainTab(activeMainTab === 'threads' ? 'chat' : 'threads')
+);
+
+threadsSearchInput.addEventListener('input', () => renderThreadsListView());
+btnThreadsRefresh.addEventListener('click', () => void fetchRemoteCliSessionsList(true));
+btnScopeCurrentDir.addEventListener('click', () => {
+  includeAllDirsInHistory = false;
+  void fetchRemoteCliSessionsList(true);
+});
+btnScopeAllDirs.addEventListener('click', () => {
+  includeAllDirsInHistory = true;
+  void fetchRemoteCliSessionsList(true);
+});
+btnThreadsNewChat.addEventListener('click', () => startFreshConversationThread());
+
+function startFreshConversationThread(): void {
+  const cur = getActiveThread();
+  // If current thread is already an empty draft, just switch to chat view & focus input!
+  if (cur.turns.length === 0 && !cur.sessionId && !cur.streaming) {
+    switchToMainTab('chat');
+    promptInput.focus();
+    return;
+  }
+  // Create a brand-new conversation thread WITHOUT aborting any background streaming thread!
+  const fresh = createBlankThread({
+    agentId: selectedAgentId,
+    workspaceAlias: selectedRepoAlias
+  });
+  switchActiveThread(fresh.threadId, true);
+  promptInput.focus();
+}
+
+btnNewChat.addEventListener('click', () => startFreshConversationThread());
+
+// ============================================================================
+// Model, Effort, Proxy & Finder Workdir Menus
+// ============================================================================
 
 function loadSavedModelPrefForCurrentAgent(): void {
   const pref = perAgentModelPrefs[selectedAgentId];
@@ -634,7 +1244,7 @@ function appendLog(cls: string, text: string): void {
   const ts = new Date().toLocaleTimeString('zh-CN', { hour12: false });
   cliLogs.push({ cls, text: `[${ts}] ${text}` });
   if (cliLogs.length > 2000) cliLogs.shift();
-  if (logView.classList.contains('active')) renderLogs();
+  if (activeMainTab === 'logs') renderLogs();
 }
 
 function renderLogs(): void {
@@ -681,7 +1291,8 @@ function sanitizePathForReport(raw: string): string {
 }
 
 async function buildDiagnosticReportText(): Promise<string> {
-  const extVersion = chrome.runtime.getManifest?.()?.version || '0.5.0';
+  const extVersion = chrome.runtime.getManifest?.()?.version || '0.6.0';
+  const cur = getActiveThread();
   let serverDiag: any = null;
   try {
     const { baseUrl, headers } = await getBridgeAuthInfo();
@@ -690,7 +1301,7 @@ async function buildDiagnosticReportText(): Promise<string> {
       serverDiag = await resp.json();
     }
   } catch {
-    // Bridge may be offline
+    // offline
   }
 
   const lines: string[] = [];
@@ -699,10 +1310,11 @@ async function buildDiagnosticReportText(): Promise<string> {
   lines.push(`Generated At : ${new Date().toISOString()}`);
   lines.push('==========================================================');
   lines.push('');
-  lines.push('[1] Side Panel Session State');
+  lines.push('[1] Side Panel Multi-Thread Session State');
   lines.push(`  Bridge Online     : ${bridgeOnline}`);
-  lines.push(`  Dialog ID         : ${currentDialogId}`);
-  lines.push(`  CLI Session ID    : ${sessionId || 'none'}`);
+  lines.push(`  Open Threads      : ${threadsById.size} (streaming=${countStreamingThreads()})`);
+  lines.push(`  Active Dialog ID  : ${cur.dialogId}`);
+  lines.push(`  CLI Session ID    : ${cur.sessionId || 'none'}`);
   lines.push(`  Selected Agent    : ${selectedAgentId}`);
   lines.push(`  Model Override    : ${selectedModelOverride}`);
   lines.push(`  Effort Override   : ${selectedEffortOverride}`);
@@ -710,7 +1322,6 @@ async function buildDiagnosticReportText(): Promise<string> {
   lines.push(`  Write Mode        : ${readOnlyMode ? 'LOCKED (只读问答)' : 'WRITABLE (可改 HTML)'}`);
   lines.push(`  Bound Workdir     : ${selectedRepoAlias || 'none'}`);
   lines.push(`  Active Page Title : ${targetPageTitle || 'none'}`);
-  lines.push(`  Active File Type  : ${targetFileUrl ? (targetFileUrl.startsWith('file://') ? `file://.../${decodeURIComponent(targetFileUrl.split('/').pop() || '')}` : targetFileUrl.slice(0, 80)) : 'none'}`);
   lines.push(`  Active Anchor     : ${(activeAnchor?.exact || '').slice(0, 120) || 'none'}`);
   lines.push('');
 
@@ -730,8 +1341,8 @@ async function buildDiagnosticReportText(): Promise<string> {
     lines.push('');
   }
 
-  lines.push(`[3] Conversation Turns Summary (${turns.length} items)`);
-  turns.forEach((t, idx) => {
+  lines.push(`[3] Active Conversation Turns (${cur.turns.length} items)`);
+  cur.turns.forEach((t, idx) => {
     if (t.role === 'user') {
       lines.push(
         `  #${idx + 1} [USER] imgs=${t.attachedImages?.length || 0} quote="${(t.attachedExcerpt || '').slice(0, 50)}" text="${t.text.slice(0, 120)}"`
@@ -798,22 +1409,6 @@ async function downloadDiagnosticsFile(): Promise<void> {
 btnCopyDiag.addEventListener('click', () => void copyDiagnosticsToClipboard(btnCopyDiag));
 btnDownloadDiag.addEventListener('click', () => void downloadDiagnosticsFile());
 
-tabChat.addEventListener('click', () => {
-  tabChat.classList.add('active');
-  tabLogs.classList.remove('active');
-  chatStage.classList.remove('hidden');
-  logView.classList.remove('active');
-  syncScrollBottomButtonVisibility();
-});
-
-tabLogs.addEventListener('click', () => {
-  tabLogs.classList.add('active');
-  tabChat.classList.remove('active');
-  chatStage.classList.add('hidden');
-  logView.classList.add('active');
-  renderLogs();
-});
-
 async function syncActiveTab(autoInject = false): Promise<boolean> {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -859,8 +1454,9 @@ async function loadConfigFromBridge(): Promise<void> {
       (res.detectedAgents || []).map((a: any) => [a.id, Boolean(a.installed)])
     );
 
+    const cur = getActiveThread();
     connDot.className = 'conn-dot ok';
-    connText.textContent = sessionId ? `续聊 #${sessionId.slice(0, 6)}` : '已就绪';
+    connText.textContent = cur.sessionId ? `续聊 #${cur.sessionId.slice(0, 6)}` : '已就绪';
 
     const enabled = config.agents.filter((a) => a.enabled);
     if (!enabled.some((a) => a.id === selectedAgentId)) {
@@ -876,14 +1472,6 @@ async function loadConfigFromBridge(): Promise<void> {
     appendLog('err', `Bridge 连接失败: ${err?.message || err}`);
   }
   syncPillLabels();
-}
-
-function resetPersistentDialog(nextSessionId?: string, nextResumedTitle = ''): void {
-  const oldId = currentDialogId;
-  currentDialogId = newUid('dlg');
-  sessionId = nextSessionId;
-  resumedSessionTitle = nextResumedTitle;
-  chrome.runtime.sendMessage({ type: 'bridge:closeDialog', dialogId: oldId }).catch(() => {});
 }
 
 function syncAgentDefaults(): void {
@@ -948,10 +1536,8 @@ function syncPillLabels(): void {
     trigRepo.title = '点击选择工作目录或唤起 Finder 添加目录';
   }
 
-  btnHistory.classList.toggle('active', Boolean(sessionId));
-  btnHistory.title = sessionId
-    ? `当前已关联 CLI 会话 #${sessionId.slice(0, 8)} (${resumedSessionTitle || '点击切换其他历史会话'})`
-    : 'Resume 选择当前工作目录的 CLI 历史对话';
+  const cur = getActiveThread();
+  btnHistory.classList.toggle('active', activeMainTab === 'threads' || Boolean(cur.sessionId));
 
   trigLock.classList.toggle('safe', readOnlyMode);
   trigLock.classList.toggle('writable', !readOnlyMode);
@@ -975,7 +1561,6 @@ function openMenu(
   menuPopover.classList.toggle('wide', Boolean(opts?.wide));
   buildItems(menuPopover);
   menuPopover.classList.add('open');
-
   positionMenuRelativeTo(anchorBtn, Boolean(opts?.alignTopbar));
 }
 
@@ -1011,8 +1596,7 @@ document.addEventListener('click', (e) => {
     !trigModel.contains(t) &&
     !trigEffort.contains(t) &&
     !trigProxy.contains(t) &&
-    !trigRepo.contains(t) &&
-    !btnHistory.contains(t)
+    !trigRepo.contains(t)
   ) {
     closeMenu();
   }
@@ -1047,10 +1631,26 @@ trigAgent.addEventListener('click', () => {
       btn.addEventListener('click', async () => {
         if (selectedAgentId !== a.id) {
           selectedAgentId = a.id;
-          resetPersistentDialog();
           syncAgentDefaults();
+          const cur = getActiveThread();
+          // If current dialog window is an untouched blank draft, bind its CLI in place;
+          // otherwise ALWAYS open a brand-new conversation window for the switched CLI without interrupting existing threads!
+          if (cur.turns.length === 0 && !cur.sessionId && !cur.streaming) {
+            cur.agentId = a.id;
+            syncPillLabels();
+            renderFullTimeline(false);
+          } else {
+            const nextThr = createBlankThread({
+              agentId: a.id,
+              workspaceAlias: selectedRepoAlias
+            });
+            switchActiveThread(nextThr.threadId, true);
+          }
           schedulePersistDialogState(true);
           await refreshModelCatalogForCurrentAgent(false);
+          if (activeMainTab === 'threads') {
+            void fetchRemoteCliSessionsList(true);
+          }
         }
         closeMenu();
       });
@@ -1279,10 +1879,14 @@ async function triggerFinderDirectoryPick(): Promise<void> {
     if (res?.ok && !res.cancelled && res.workspace) {
       if (res.config) config = res.config as PinAgentConfig;
       selectedRepoAlias = res.workspace.alias;
+      getActiveThread().workspaceAlias = selectedRepoAlias;
       await chrome.storage.local.set({ lastRepoAlias: selectedRepoAlias });
       syncPillLabels();
       schedulePersistDialogState(true);
       appendLog('meta', `已通过 Finder 切换工作目录: ${res.workspace.alias}`);
+      if (activeMainTab === 'threads') {
+        void fetchRemoteCliSessionsList(true);
+      }
     } else {
       lblRepo.textContent = prevLabel;
       if (res && !res.ok) {
@@ -1338,10 +1942,14 @@ trigRepo.addEventListener('click', () => {
       `;
       btn.addEventListener('click', async () => {
         selectedRepoAlias = item.alias;
+        getActiveThread().workspaceAlias = selectedRepoAlias;
         await chrome.storage.local.set({ lastRepoAlias: selectedRepoAlias });
         syncPillLabels();
         schedulePersistDialogState(true);
         closeMenu();
+        if (activeMainTab === 'threads') {
+          void fetchRemoteCliSessionsList(true);
+        }
       });
       menu.appendChild(btn);
     }
@@ -1374,219 +1982,6 @@ function formatRelativeTime(iso: string): string {
   const d = new Date(ts);
   return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
-
-async function resumeHistoricalSession(item: CliSessionSummary): Promise<void> {
-  if (isStreaming) {
-    alert('当前有正在生成的回答，请先等待完成或点击停止后再切换历史会话。');
-    return;
-  }
-  closeMenu();
-  resetPersistentDialog(item.sessionId, item.title);
-  connText.textContent = `加载会话 #${item.sessionId.slice(0, 6)}...`;
-
-  try {
-    const res = await chrome.runtime.sendMessage({
-      type: 'bridge:getSessionMessages',
-      agentId: selectedAgentId,
-      sessionId: item.sessionId
-    });
-    const historyTurns = Array.isArray(res?.turns)
-      ? (res.turns as CliSessionHistoryTurn[])
-      : [];
-
-    turns = historyTurns.map((ht) => {
-      const turn: TurnItem = {
-        id: newUid('turn'),
-        role: ht.role,
-        text: ht.text,
-        thoughts: ht.thoughts || '',
-        attachedExcerpt: ht.attachedExcerpt,
-        attachedAnchor: ht.attachedAnchor,
-        attachedSectionHeading: ht.attachedSectionHeading,
-        attachedFileUrl: ht.attachedFileUrl,
-        ranInReadOnly: readOnlyMode,
-        steps: []
-      };
-      if (turn.role === 'assistant') ensureTurnSegments(turn);
-      return turn;
-    });
-  } catch {
-    turns = [];
-  }
-
-  connText.textContent = `续聊 #${item.sessionId.slice(0, 6)}`;
-  appendLog('meta', `已恢复 [${selectedAgentId}] 历史对话: ${item.title} (session=${item.sessionId})`);
-  syncPillLabels();
-  schedulePersistDialogState(true);
-  renderFullTimeline(true);
-  promptInput.focus();
-}
-
-function openResumeHistoryMenu(anchorEl: HTMLElement, belowTopbar = true): void {
-  openMenu(
-    anchorEl,
-    (menu) => {
-      let cachedSessions: CliSessionSummary[] = [];
-      let searchKeyword = '';
-
-      const head = document.createElement('div');
-      head.className = 'menu-label';
-      const titleSpan = document.createElement('span');
-      titleSpan.textContent = `🕘 恢复 ${selectedAgentId} 历史对话`;
-
-      const controls = document.createElement('span');
-      controls.style.display = 'inline-flex';
-      controls.style.gap = '6px';
-
-      const scopeBtn = document.createElement('button');
-      scopeBtn.type = 'button';
-      scopeBtn.style.border = '1px solid var(--border)';
-      scopeBtn.style.background = 'var(--surface-2)';
-      scopeBtn.style.color = 'var(--ink-2)';
-      scopeBtn.style.borderRadius = '5px';
-      scopeBtn.style.fontSize = '10px';
-      scopeBtn.style.padding = '1px 6px';
-      scopeBtn.style.cursor = 'pointer';
-      const updateScopeLabel = () => {
-        scopeBtn.textContent = includeAllDirsInHistory ? '全部目录' : '当前目录优先';
-      };
-      updateScopeLabel();
-
-      controls.appendChild(scopeBtn);
-      head.appendChild(titleSpan);
-      head.appendChild(controls);
-      menu.appendChild(head);
-
-      const searchInput = document.createElement('input');
-      searchInput.type = 'text';
-      searchInput.className = 'menu-search';
-      searchInput.placeholder = '搜索历史会话标题或提问内容...';
-      searchInput.addEventListener('click', (e) => e.stopPropagation());
-      menu.appendChild(searchInput);
-
-      if (sessionId) {
-        const freshBtn = document.createElement('button');
-        freshBtn.type = 'button';
-        freshBtn.className = 'menu-item';
-        freshBtn.style.color = 'var(--accent)';
-        freshBtn.style.fontWeight = '600';
-        freshBtn.textContent = '+ 脱离当前续聊，开启全新空白上下文';
-        freshBtn.addEventListener('click', () => {
-          closeMenu();
-          btnNewChat.click();
-        });
-        menu.appendChild(freshBtn);
-
-        const d = document.createElement('div');
-        d.className = 'menu-divider';
-        menu.appendChild(d);
-      }
-
-      const listBox = document.createElement('div');
-      listBox.className = 'session-list';
-      listBox.innerHTML =
-        '<div style="padding:14px 8px;text-align:center;color:var(--ink-muted);font-size:11.5px;">正在扫描当前工作目录历史会话...</div>';
-      menu.appendChild(listBox);
-
-      const renderSessionRows = (workdirLabel?: string) => {
-        if (workdirLabel) {
-          titleSpan.textContent = `🕘 ${selectedAgentId} 历史对话 (${workdirLabel})`;
-        }
-        const kw = searchKeyword.trim().toLowerCase();
-        const filtered = kw
-          ? cachedSessions.filter(
-              (s) =>
-                s.title.toLowerCase().includes(kw) ||
-                s.preview.toLowerCase().includes(kw) ||
-                (s.workspaceLabel || '').toLowerCase().includes(kw)
-            )
-          : cachedSessions;
-
-        listBox.innerHTML = '';
-        if (filtered.length === 0) {
-          listBox.innerHTML = `<div style="padding:16px 10px;text-align:center;color:var(--ink-muted);font-size:11.5px;">${
-            kw
-              ? '未找到匹配该关键词的历史会话'
-              : '当前工作目录下暂无已保存的 CLI 历史对话（可点击右上角切换「全部目录」或先通过 Finder 选择项目目录）'
-          }</div>`;
-          return;
-        }
-
-        for (const item of filtered) {
-          const card = document.createElement('button');
-          card.type = 'button';
-          const isCurrent = sessionId === item.sessionId;
-          card.className = `session-card ${isCurrent ? 'current' : ''}`;
-
-          const badges: string[] = [];
-          if (item.workspaceLabel) {
-            badges.push(
-              `<span class="session-badge">📁 ${escapeHtml(item.workspaceLabel)}</span>`
-            );
-          }
-          if (item.stepCount) {
-            badges.push(`<span class="session-badge">${item.stepCount} 步</span>`);
-          }
-          if (isCurrent) {
-            badges.push(`<span class="session-badge" style="color:var(--accent-ink);">当前续聊 ✓</span>`);
-          }
-
-          card.innerHTML = `
-            <div class="session-card-top">
-              <span class="session-card-title">${escapeHtml(item.title)}</span>
-              <span class="session-card-time">${escapeHtml(formatRelativeTime(item.updatedAt))}</span>
-            </div>
-            ${
-              item.preview && item.preview !== item.title
-                ? `<div class="session-card-sub">${escapeHtml(item.preview)}</div>`
-                : ''
-            }
-            ${badges.length > 0 ? `<div class="session-card-badges">${badges.join('')}</div>` : ''}
-          `;
-          card.addEventListener('click', () => void resumeHistoricalSession(item));
-          listBox.appendChild(card);
-        }
-      };
-
-      const fetchList = async () => {
-        listBox.innerHTML =
-          '<div style="padding:14px 8px;text-align:center;color:var(--ink-muted);font-size:11.5px;">正在加载历史对话...</div>';
-        await syncActiveTab(false);
-        const res = await chrome.runtime
-          .sendMessage({
-            type: 'bridge:listSessions',
-            agentId: selectedAgentId,
-            workspaceAlias: selectedRepoAlias,
-            htmlFilePath: targetFileUrl,
-            includeAllDirs: includeAllDirsInHistory
-          })
-          .catch(() => null);
-
-        cachedSessions = Array.isArray(res?.sessions) ? (res.sessions as CliSessionSummary[]) : [];
-        renderSessionRows(res?.activeWorkdirLabel);
-        positionMenuRelativeTo(anchorEl, belowTopbar);
-      };
-
-      searchInput.addEventListener('input', () => {
-        searchKeyword = searchInput.value;
-        renderSessionRows();
-      });
-
-      scopeBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        includeAllDirsInHistory = !includeAllDirsInHistory;
-        updateScopeLabel();
-        void fetchList();
-      });
-
-      void fetchList();
-      setTimeout(() => searchInput.focus(), 20);
-    },
-    { wide: true, alignTopbar: belowTopbar }
-  );
-}
-
-btnHistory.addEventListener('click', () => openResumeHistoryMenu(btnHistory, true));
 
 trigLock.addEventListener('click', () => {
   readOnlyMode = !readOnlyMode;
@@ -1823,28 +2218,7 @@ btnSettings.addEventListener('click', () => {
   chrome.runtime.openOptionsPage();
 });
 
-btnNewChat.addEventListener('click', () => {
-  if (isStreaming) {
-    chrome.runtime
-      .sendMessage({ type: 'bridge:abortDialog', dialogId: currentDialogId })
-      .catch(() => {});
-    activeStreamAbort?.abort();
-  }
-  resetPersistentDialog();
-  turns = [];
-  stagedImages = [];
-  lastInferredCropAnchor = null;
-  editingNoteId = undefined;
-  followupTitle = '';
-  if (bridgeOnline) connText.textContent = '新对话';
-  syncPillLabels();
-  schedulePersistDialogState(true);
-  renderChips();
-  renderFullTimeline(true);
-  promptInput.focus();
-});
-
-// --- Context Sync from Left HTML Page & Right-Click Menu ---
+// --- Context Sync from Left HTML Page & Sticky-Note Follow-Up ---
 function applyIncomingContext(ctx: ActivePageSelectionContext): void {
   btnPicker.classList.remove('active');
   btnTopShot.classList.remove('active');
@@ -1859,32 +2233,50 @@ function applyIncomingContext(ctx: ActivePageSelectionContext): void {
   }
 
   if (ctx.followup) {
-    resetPersistentDialog(ctx.followup.sessionId, ctx.followup.noteTitle || ctx.followup.noteId);
-    turns = [];
-    editingNoteId = ctx.followup.noteId;
-    followupTitle = ctx.followup.noteTitle || ctx.followup.noteId;
+    const fAgent = ctx.followup.agentId || selectedAgentId;
+    const fSid = ctx.followup.sessionId || undefined;
+    const fRepo = ctx.followup.repoAlias || selectedRepoAlias;
+    const fTitle = ctx.followup.noteTitle || ctx.followup.noteId;
+
+    // Reuse or create a dedicated thread for this sticky note follow-up WITHOUT interrupting other threads!
+    let targetThr: ConversationThread | undefined;
+    if (fSid) {
+      for (const thr of threadsById.values()) {
+        if (thr.agentId === fAgent && thr.sessionId === fSid) {
+          targetThr = thr;
+          break;
+        }
+      }
+    }
+    if (!targetThr) {
+      targetThr = createBlankThread({
+        agentId: fAgent,
+        sessionId: fSid,
+        title: `续聊: ${fTitle}`,
+        workspaceAlias: fRepo,
+        editingNoteId: ctx.followup.noteId,
+        followupTitle: fTitle
+      });
+    } else {
+      targetThr.editingNoteId = ctx.followup.noteId;
+      targetThr.followupTitle = fTitle;
+    }
+
     activeAnchor = null;
-    if (ctx.followup.agentId) {
-      selectedAgentId = ctx.followup.agentId;
-      loadSavedModelPrefForCurrentAgent();
-      void refreshModelCatalogForCurrentAgent(false);
-    }
-    if (ctx.followup.sessionId) {
-      connText.textContent = `续聊 #${ctx.followup.sessionId.slice(0, 6)}`;
-    }
-    if (ctx.followup.repoAlias) selectedRepoAlias = ctx.followup.repoAlias;
-    syncPillLabels();
-    schedulePersistDialogState(true);
+    switchActiveThread(targetThr.threadId, true);
     renderChips();
-    renderFullTimeline(true);
     promptInput.focus();
     return;
   }
 
   if (ctx.anchor?.exact) {
-    editingNoteId = undefined;
-    followupTitle = '';
+    const cur = getActiveThread();
+    cur.editingNoteId = undefined;
+    cur.followupTitle = undefined;
     activeAnchor = ctx.anchor;
+    if (activeMainTab !== 'chat') {
+      switchToMainTab('chat');
+    }
     schedulePersistDialogState(false);
     renderChips();
     promptInput.focus();
@@ -1893,6 +2285,10 @@ function applyIncomingContext(ctx: ActivePageSelectionContext): void {
 
 function renderChips(): void {
   chipsTray.innerHTML = '';
+  const cur = getActiveThread();
+  const editingNoteId = cur.editingNoteId;
+  const followupTitle = cur.followupTitle || '';
+
   if (!activeAnchor && !editingNoteId && stagedImages.length === 0) {
     chipsTray.classList.remove('visible');
     return;
@@ -1939,8 +2335,8 @@ function renderChips(): void {
     });
     chip.querySelector('.ctx-chip-rm')?.addEventListener('click', () => {
       activeAnchor = null;
-      editingNoteId = undefined;
-      followupTitle = '';
+      cur.editingNoteId = undefined;
+      cur.followupTitle = undefined;
       schedulePersistDialogState(false);
       renderChips();
     });
@@ -1984,16 +2380,17 @@ promptInput.addEventListener('input', () => {
 promptInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
-    if (!isStreaming) void sendTurn();
+    if (!getActiveThread().streaming) void sendTurn();
   }
 });
 
 btnSend.addEventListener('click', () => {
-  if (isStreaming) {
+  const cur = getActiveThread();
+  if (cur.streaming) {
     chrome.runtime
-      .sendMessage({ type: 'bridge:abortDialog', dialogId: currentDialogId })
+      .sendMessage({ type: 'bridge:abortDialog', dialogId: cur.dialogId })
       .catch(() => {});
-    activeStreamAbort?.abort();
+    streamAbortsByThreadId.get(cur.threadId)?.abort();
   } else {
     void sendTurn();
   }
@@ -2013,8 +2410,23 @@ async function getBridgeAuthInfo(): Promise<{ baseUrl: string; headers: Record<s
 }
 
 async function sendTurn(): Promise<void> {
+  let thread = getActiveThread();
   const rawPrompt = promptInput.value.trim();
-  if ((!rawPrompt && stagedImages.length === 0) || isStreaming) return;
+  if ((!rawPrompt && stagedImages.length === 0) || thread.streaming) return;
+
+  // Invariant: Within the same dialog window, if CLI hasn't changed, ALWAYS stay in the same conversation (`dialogId` + `sessionId`).
+  // If user switched to a different CLI while viewing a non-empty dialog window, open a fresh conversation window for the new CLI!
+  if ((thread.turns.length > 0 || thread.sessionId) && thread.agentId !== selectedAgentId) {
+    thread = createBlankThread({
+      agentId: selectedAgentId,
+      workspaceAlias: selectedRepoAlias
+    });
+    activeThreadId = thread.threadId;
+  }
+
+  if (activeMainTab !== 'chat') {
+    switchToMainTab('chat');
+  }
 
   if (!bridgeOnline) {
     await loadConfigFromBridge();
@@ -2034,13 +2446,21 @@ async function sendTurn(): Promise<void> {
   stagedImages = [];
   renderChips();
 
+  thread.agentId = selectedAgentId;
+  thread.workspaceAlias = selectedRepoAlias;
+  thread.updatedAt = Date.now();
+  if (!thread.title || thread.title === '新对话') {
+    thread.title = (rawPrompt || effectiveAnchor?.exact || '截图问答').replace(/\s+/g, ' ').slice(0, 48);
+  }
+
   const userTurn: TurnItem = {
     id: newUid('turn'),
     role: 'user',
     text: rawPrompt,
-    attachedExcerpt: effectiveAnchor?.exact || (editingNoteId ? followupTitle : undefined),
+    attachedExcerpt:
+      effectiveAnchor?.exact || (thread.editingNoteId ? thread.followupTitle : undefined),
     attachedAnchor: effectiveAnchor ? { ...effectiveAnchor } : undefined,
-    attachedNoteId: editingNoteId,
+    attachedNoteId: thread.editingNoteId,
     attachedSectionHeading: targetSectionHeading || undefined,
     attachedFileUrl: targetFileUrl || undefined,
     attachedImages: turnImages,
@@ -2062,18 +2482,18 @@ async function sendTurn(): Promise<void> {
     streaming: true
   };
 
-  const wasEmpty = turns.length === 0;
-  turns.push(userTurn, assistant);
-  setStreamingState(true);
+  const wasEmpty = thread.turns.length === 0;
+  thread.turns.push(userTurn, assistant);
+  thread.streaming = true;
   isPinnedToBottom = true;
+  updateStreamingBadgesAndSendButton();
   schedulePersistDialogState(true);
 
   if (wasEmpty) {
     renderFullTimeline(true);
   } else {
-    // Append ONLY the new user & assistant turn nodes — zero DOM wipe of earlier history!
-    chatView.appendChild(createTurnDomElement(userTurn));
-    chatView.appendChild(createTurnDomElement(assistant));
+    chatView.appendChild(createTurnDomElement(thread, userTurn));
+    chatView.appendChild(createTurnDomElement(thread, assistant));
     maybeAutoScrollChat(true);
   }
 
@@ -2086,16 +2506,16 @@ async function sendTurn(): Promise<void> {
   }));
 
   const payload: ChatTurnRequest = {
-    dialogId: currentDialogId,
-    agentId: selectedAgentId,
+    dialogId: thread.dialogId,
+    agentId: thread.agentId,
     prompt,
     images: wireImages.length > 0 ? wireImages : undefined,
     proxyOverride,
     modelOverride: selectedModelOverride !== 'default' ? selectedModelOverride : undefined,
     effortOverride: selectedEffortOverride !== 'default' ? selectedEffortOverride : undefined,
     readOnly: readOnlyMode,
-    repoAliases: selectedRepoAlias ? [selectedRepoAlias] : [],
-    sessionId,
+    repoAliases: thread.workspaceAlias ? [thread.workspaceAlias] : [],
+    sessionId: thread.sessionId,
     htmlContext: {
       filePath: targetFileUrl,
       pageTitle: targetPageTitle,
@@ -2107,7 +2527,7 @@ async function sendTurn(): Promise<void> {
   };
   assistant.retryPayload = payload;
 
-  await executeStreamForAssistantTurn(payload, assistant, true);
+  void executeStreamForThread(thread, payload, assistant, true);
 }
 
 async function waitForBridgeOnline(maxAttempts = 4, delayMs = 900): Promise<boolean> {
@@ -2127,27 +2547,33 @@ async function waitForBridgeOnline(maxAttempts = 4, delayMs = 900): Promise<bool
   return false;
 }
 
-async function retryFailedAssistantTurn(assistant: TurnItem): Promise<void> {
-  if (isStreaming || !assistant.retryPayload) return;
+async function retryFailedAssistantTurn(
+  thread: ConversationThread,
+  assistant: TurnItem
+): Promise<void> {
+  if (thread.streaming || !assistant.retryPayload) return;
   assistant.error = undefined;
   assistant.streaming = true;
   assistant.elapsedSec = 0;
   assistant.waitingHint = '正在重连本地 CLI...';
+  thread.streaming = true;
   const nextPayload: ChatTurnRequest = {
     ...assistant.retryPayload,
-    dialogId: currentDialogId,
+    dialogId: thread.dialogId,
     modelOverride: selectedModelOverride !== 'default' ? selectedModelOverride : undefined,
     effortOverride: selectedEffortOverride !== 'default' ? selectedEffortOverride : undefined,
-    sessionId: sessionId || assistant.retryPayload.sessionId
+    sessionId: thread.sessionId || assistant.retryPayload.sessionId
   };
   assistant.retryPayload = nextPayload;
-  setStreamingState(true);
-  patchAssistantTurnExtrasDom(assistant);
-  await executeStreamForAssistantTurn(nextPayload, assistant, false);
+  updateStreamingBadgesAndSendButton();
+  if (activeThreadId === thread.threadId) {
+    patchAssistantTurnExtrasDom(thread, assistant);
+  }
+  await executeStreamForThread(thread, nextPayload, assistant, false);
 }
 
 // ============================================================================
-// Surgical Zero-Jump Incremental DOM Renderer (ChatGPT Interleaved Timeline)
+// Surgical Zero-Jump Incremental DOM Renderer (Thread-Isolated!)
 // ============================================================================
 
 function describeToolDisplay(
@@ -2156,38 +2582,39 @@ function describeToolDisplay(
   summary?: string
 ): { iconSvg: string; title: string; subtitle?: string } {
   const lower = toolName.toLowerCase();
+  const cleanSummary = summary ? compactDisplayPathsInText(summary) : undefined;
   if (/read_file|view_file|read_resource|^read$/.test(lower)) {
     return {
       iconSvg: ICON_FILE,
       title: done ? '已读取文件' : '正在读取文件',
-      subtitle: summary
+      subtitle: cleanSummary
     };
   }
   if (/run_command|^command$|^bash$|exec/.test(lower)) {
     return {
       iconSvg: ICON_TERMINAL,
       title: done ? '已运行 1 条命令' : '正在运行命令',
-      subtitle: summary
+      subtitle: cleanSummary
     };
   }
   if (/grep|search|find|glob|list_dir/.test(lower)) {
     return {
       iconSvg: ICON_BRANCH_SEARCH,
       title: done ? '已检索源码' : '正在检索源码',
-      subtitle: summary
+      subtitle: cleanSummary
     };
   }
   if (/edit|write|replace|patch|sed/.test(lower)) {
     return {
       iconSvg: ICON_EDIT_PEN,
       title: done ? '已更新文件' : '正在更新文件',
-      subtitle: summary
+      subtitle: cleanSummary
     };
   }
   return {
     iconSvg: ICON_TERMINAL,
     title: done ? `已执行 ${toolName}` : `正在执行 ${toolName}`,
-    subtitle: summary
+    subtitle: cleanSummary
   };
 }
 
@@ -2217,8 +2644,8 @@ function buildToolTriggerInner(seg: Extract<TimelineSegment, { kind: 'tool' }>):
 
 function buildToolDrawerText(seg: Extract<TimelineSegment, { kind: 'tool' }>): string {
   const parts: string[] = [];
-  if (seg.summary) parts.push(`${seg.toolName}: ${seg.summary}`);
-  if (seg.output) parts.push(seg.output);
+  if (seg.summary) parts.push(`${seg.toolName}: ${compactDisplayPathsInText(seg.summary)}`);
+  if (seg.output) parts.push(compactDisplayPathsInText(seg.output));
   if (typeof seg.durationSec === 'number') parts.push(`耗时 ${seg.durationSec.toFixed(2)}s`);
   return parts.join('\n');
 }
@@ -2227,7 +2654,6 @@ function upsertSegmentDomNode(turnEl: HTMLElement, seg: TimelineSegment): void {
   const timelineEl = turnEl.querySelector('.assistant-timeline') as HTMLElement | null;
   if (!timelineEl) return;
 
-  // Hide initial `.tl-waiting` indicator as soon as any real segment arrives!
   const waitingEl = turnEl.querySelector('.tl-waiting') as HTMLElement | null;
   if (waitingEl) waitingEl.style.display = 'none';
 
@@ -2305,7 +2731,8 @@ function patchAssistantHeartbeatDom(assistant: TurnItem): void {
   }
 }
 
-function patchAssistantTurnExtrasDom(assistant: TurnItem): void {
+function patchAssistantTurnExtrasDom(thread: ConversationThread, assistant: TurnItem): void {
+  if (activeThreadId !== thread.threadId) return;
   const turnEl = chatView.querySelector(`[data-turn-id="${assistant.id}"]`) as HTMLElement | null;
   if (!turnEl) return;
 
@@ -2340,7 +2767,7 @@ function patchAssistantTurnExtrasDom(assistant: TurnItem): void {
         ?.addEventListener('click', () => void reloadLeftHtmlTabPreserveScroll());
       banner
         .querySelector('[data-act="undo"]')
-        ?.addEventListener('click', () => void undoDirectHtmlEdit(assistant));
+        ?.addEventListener('click', () => void undoDirectHtmlEdit(thread, assistant));
     }
     extrasBox.appendChild(banner);
   }
@@ -2361,7 +2788,7 @@ function patchAssistantTurnExtrasDom(assistant: TurnItem): void {
       retryBtn.type = 'button';
       retryBtn.className = 'err-retry-btn';
       retryBtn.textContent = '↻ 重试本轮';
-      retryBtn.addEventListener('click', () => void retryFailedAssistantTurn(assistant));
+      retryBtn.addEventListener('click', () => void retryFailedAssistantTurn(thread, assistant));
       actWrap.appendChild(retryBtn);
     }
 
@@ -2385,7 +2812,7 @@ function patchAssistantTurnExtrasDom(assistant: TurnItem): void {
     btnDistill.className = 'act-chip primary';
     btnDistill.innerHTML = `
       ${ICON_SPARKLES}
-      <span>${editingNoteId ? '提炼更新便签' : '钉入折叠便签'}</span>
+      <span>${thread.editingNoteId ? '提炼更新便签' : '钉入折叠便签'}</span>
     `;
     btnDistill.addEventListener('click', () =>
       void openPinSheet(assistant.questionForTurn || '', assistant.text, true)
@@ -2407,7 +2834,7 @@ function patchAssistantTurnExtrasDom(assistant: TurnItem): void {
     const btnQuick = document.createElement('button');
     btnQuick.type = 'button';
     btnQuick.className = 'act-chip';
-    btnQuick.textContent = editingNoteId ? '原话覆盖' : '直接钉便签';
+    btnQuick.textContent = thread.editingNoteId ? '原话覆盖' : '直接钉便签';
     btnQuick.addEventListener('click', () =>
       void openPinSheet(assistant.questionForTurn || '', assistant.text, false)
     );
@@ -2417,7 +2844,7 @@ function patchAssistantTurnExtrasDom(assistant: TurnItem): void {
     btnCopy.className = 'act-chip';
     btnCopy.textContent = '复制';
     btnCopy.addEventListener('click', () => {
-      void navigator.clipboard.writeText(assistant.text);
+      void navigator.clipboard.writeText(compactDisplayPathsInText(assistant.text));
       btnCopy.textContent = '已复制';
       setTimeout(() => (btnCopy.textContent = '复制'), 1300);
     });
@@ -2428,7 +2855,7 @@ function patchAssistantTurnExtrasDom(assistant: TurnItem): void {
   }
 }
 
-function createTurnDomElement(t: TurnItem): HTMLElement {
+function createTurnDomElement(thread: ConversationThread, t: TurnItem): HTMLElement {
   if (!t.id) t.id = newUid('turn');
 
   if (t.role === 'user') {
@@ -2486,7 +2913,6 @@ function createTurnDomElement(t: TurnItem): HTMLElement {
     return group;
   }
 
-  // Assistant Turn Container
   const wrap = document.createElement('div');
   wrap.className = 'turn-assistant';
   wrap.dataset.turnId = t.id;
@@ -2507,16 +2933,9 @@ function createTurnDomElement(t: TurnItem): HTMLElement {
     upsertSegmentDomNode(wrap, seg);
   }
 
-  // Attach temporarily so patchAssistantTurnExtrasDom can query inside `wrap` or populate directly
-  const populateExtrasInline = () => {
-    const extrasBox = wrap.querySelector('.assistant-extras') as HTMLElement;
-    if (!extrasBox) return;
-    if (t.htmlEdit || t.error || (!t.streaming && t.text.trim())) {
-      // Queue after mount or populate right now
-      requestAnimationFrame(() => patchAssistantTurnExtrasDom(t));
-    }
-  };
-  populateExtrasInline();
+  if (t.htmlEdit || t.error || (!t.streaming && t.text.trim())) {
+    requestAnimationFrame(() => patchAssistantTurnExtrasDom(thread, t));
+  }
 
   return wrap;
 }
@@ -2524,6 +2943,7 @@ function createTurnDomElement(t: TurnItem): HTMLElement {
 function renderFullTimeline(scrollToBottom = false): void {
   renderChips();
   chatView.innerHTML = '';
+  const cur = getActiveThread();
 
   if (!bridgeOnline) {
     const notice = document.createElement('div');
@@ -2548,15 +2968,17 @@ function renderFullTimeline(scrollToBottom = false): void {
     }
   }
 
-  if (sessionId && resumedSessionTitle) {
+  if (cur.sessionId && cur.title && cur.title !== '新对话') {
     const badge = document.createElement('div');
     badge.className = 'resumed-banner';
-    badge.title = `当前共享 CLI 会话 ID: ${sessionId}`;
-    badge.textContent = `🕘 已关联历史会话：${resumedSessionTitle} (#${sessionId.slice(0, 6)})`;
+    badge.style.cursor = 'pointer';
+    badge.title = `当前 CLI 会话 ID: ${cur.sessionId}（点击切换其他 CLI 对话）`;
+    badge.textContent = `🕘 当前对话：${cur.title} (#${cur.sessionId.slice(0, 6)})`;
+    badge.addEventListener('click', () => switchToMainTab('threads'));
     chatView.appendChild(badge);
   }
 
-  if (turns.length === 0) {
+  if (cur.turns.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty';
     empty.innerHTML = `
@@ -2565,12 +2987,12 @@ function renderFullTimeline(scrollToBottom = false): void {
           <line x1="12" y1="17" x2="12" y2="22"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/>
         </svg>
       </div>
-      <h3>常驻上下文 · 并排源码与截图考证</h3>
-      <p>左侧划词、点选节点、框选截图提问，或直接 Resume 当前工作目录的 CLI 历史会话；收起侧边栏对话亦后台持续不断流。</p>
+      <h3>精炼源码考证 · 多对话并发切换</h3>
+      <p>左侧划词、点选节点或框选截图即可提问；点击顶部「对话列表」可随时查询或切换不同 CLI 会话，切换绝不中断后台流式输出。</p>
       <div class="quick-pills">
         <button id="qpResume" class="quick-pill" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
-          Resume 历史对话
+          查询 CLI 对话列表
         </button>
         <button id="qpFinder" class="quick-pill" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
@@ -2587,9 +3009,7 @@ function renderFullTimeline(scrollToBottom = false): void {
       </div>
     `;
     chatView.appendChild(empty);
-    empty
-      .querySelector('#qpResume')
-      ?.addEventListener('click', () => openResumeHistoryMenu(btnHistory, true));
+    empty.querySelector('#qpResume')?.addEventListener('click', () => switchToMainTab('threads'));
     empty
       .querySelector('#qpFinder')
       ?.addEventListener('click', () => void triggerFinderDirectoryPick());
@@ -2601,11 +3021,11 @@ function renderFullTimeline(scrollToBottom = false): void {
     return;
   }
 
-  for (const t of turns) {
-    const el = createTurnDomElement(t);
+  for (const t of cur.turns) {
+    const el = createTurnDomElement(cur, t);
     chatView.appendChild(el);
     if (t.role === 'assistant') {
-      patchAssistantTurnExtrasDom(t);
+      patchAssistantTurnExtrasDom(cur, t);
     }
   }
 
@@ -2616,8 +3036,14 @@ function renderFullTimeline(scrollToBottom = false): void {
   }
 }
 
-function markOpenThoughtsCompleted(assistant: TurnItem): void {
-  const turnEl = chatView.querySelector(`[data-turn-id="${assistant.id}"]`) as HTMLElement | null;
+function markOpenThoughtsCompleted(
+  thread: ConversationThread,
+  assistant: TurnItem
+): void {
+  const isVisible = activeThreadId === thread.threadId;
+  const turnEl = isVisible
+    ? (chatView.querySelector(`[data-turn-id="${assistant.id}"]`) as HTMLElement | null)
+    : null;
   for (const seg of assistant.segments || []) {
     if (seg.kind === 'thought' && !seg.done) {
       seg.done = true;
@@ -2626,54 +3052,63 @@ function markOpenThoughtsCompleted(assistant: TurnItem): void {
   }
 }
 
-function createTurnEventDispatcher(assistant: TurnItem): {
+function createTurnEventDispatcher(
+  thread: ConversationThread,
+  assistant: TurnItem
+): {
   handleEvent: (ev: ChatStreamEvent) => void;
   wasDone: () => boolean;
 } {
   let receivedDone = false;
   if (!assistant.segments) assistant.segments = [];
 
-  const getTurnEl = () =>
-    chatView.querySelector(`[data-turn-id="${assistant.id}"]`) as HTMLElement | null;
+  const getVisibleTurnEl = (): HTMLElement | null => {
+    if (activeThreadId !== thread.threadId) return null;
+    return chatView.querySelector(`[data-turn-id="${assistant.id}"]`) as HTMLElement | null;
+  };
 
   const handleEvent = (ev: ChatStreamEvent) => {
     const segs = assistant.segments!;
-    const turnEl = getTurnEl();
+    const turnEl = getVisibleTurnEl();
+    const isVisible = activeThreadId === thread.threadId;
+    thread.updatedAt = Date.now();
 
     switch (ev.type) {
       case 'meta': {
-        connDot.className = 'conn-dot ok';
-        connText.textContent = ev.reusedProcess
-          ? `常驻 PID ${ev.pid}`
-          : ev.proxyActive
-            ? '代理运行'
-            : '直连运行';
+        if (isVisible) {
+          connDot.className = 'conn-dot ok';
+          connText.textContent = ev.reusedProcess
+            ? `常驻 PID ${ev.pid}`
+            : ev.proxyActive
+              ? '代理运行'
+              : '直连运行';
+          const modelInfo = [ev.resolvedModel, ev.resolvedEffort].filter(Boolean).join(' · ');
+          connText.title = `${ev.commandPreview}${modelInfo ? ` [${modelInfo}]` : ''} | ${ev.proxyDetail}`;
+        }
         const modelInfo = [ev.resolvedModel, ev.resolvedEffort].filter(Boolean).join(' · ');
-        connText.title = `${ev.commandPreview}${modelInfo ? ` [${modelInfo}]` : ''} | ${ev.proxyDetail}`;
         appendLog(
           'meta',
-          `${ev.commandPreview}${modelInfo ? ` [model=${modelInfo}]` : ''} | ${ev.proxyDetail}`
+          `[${thread.dialogId}] ${ev.commandPreview}${modelInfo ? ` [model=${modelInfo}]` : ''} | ${ev.proxyDetail}`
         );
         break;
       }
       case 'heartbeat': {
         assistant.elapsedSec = ev.elapsedSec;
-        // Surgical update of ONLY elapsed timer text — zero DOM rebuild, zero scroll jump!
-        patchAssistantHeartbeatDom(assistant);
+        if (isVisible) patchAssistantHeartbeatDom(assistant);
         break;
       }
       case 'session': {
-        sessionId = ev.sessionId;
+        thread.sessionId = ev.sessionId;
         if (assistant.retryPayload) {
           assistant.retryPayload.sessionId = ev.sessionId;
         }
-        syncPillLabels();
+        if (isVisible) syncPillLabels();
         schedulePersistDialogState(false);
-        appendLog('meta', `会话 ID: ${ev.sessionId}`);
+        appendLog('meta', `[${thread.dialogId}] 会话 ID: ${ev.sessionId}`);
         break;
       }
       case 'status': {
-        appendLog('meta', `STATUS: ${ev.label}`);
+        appendLog('meta', `[${thread.dialogId}] STATUS: ${ev.label}`);
         const durMatch = ev.label.match(/推理步完成\s*\(([\d.]+)s/);
         if (durMatch) {
           const sec = Number(durMatch[1]);
@@ -2687,13 +3122,13 @@ function createTurnEventDispatcher(assistant: TurnItem): {
           }
         } else {
           assistant.waitingHint = ev.label.replace(/\.{3}$/, '');
-          patchAssistantHeartbeatDom(assistant);
+          if (isVisible) patchAssistantHeartbeatDom(assistant);
         }
         break;
       }
       case 'thought': {
         assistant.thoughts += (assistant.thoughts ? '\n' : '') + ev.delta;
-        appendLog('meta', `THINK: ${ev.delta}`);
+        appendLog('meta', `[${thread.dialogId}] THINK: ${ev.delta}`);
 
         const lastSeg = segs[segs.length - 1];
         if (
@@ -2711,7 +3146,7 @@ function createTurnEventDispatcher(assistant: TurnItem): {
           }
           if (turnEl) upsertSegmentDomNode(turnEl, lastSeg);
         } else {
-          markOpenThoughtsCompleted(assistant);
+          markOpenThoughtsCompleted(thread, assistant);
           const newSeg: TimelineSegment = {
             id: newUid('seg'),
             kind: 'thought',
@@ -2726,11 +3161,11 @@ function createTurnEventDispatcher(assistant: TurnItem): {
           if (turnEl) upsertSegmentDomNode(turnEl, newSeg);
         }
         schedulePersistDialogState(false);
-        maybeAutoScrollChat();
+        if (isVisible) maybeAutoScrollChat();
         break;
       }
       case 'tool': {
-        markOpenThoughtsCompleted(assistant);
+        markOpenThoughtsCompleted(thread, assistant);
         const baseLabel = ev.summary ? `${ev.name} · ${ev.summary}` : ev.name;
 
         if (ev.state === 'done') {
@@ -2766,7 +3201,7 @@ function createTurnEventDispatcher(assistant: TurnItem): {
           ]
             .filter(Boolean)
             .join(' · ');
-          appendLog('tool', `TOOL DONE: ${baseLabel}${extra ? ` -> ${extra}` : ''}`);
+          appendLog('tool', `[${thread.dialogId}] TOOL DONE: ${baseLabel}${extra ? ` -> ${extra}` : ''}`);
         } else {
           const startSeg: TimelineSegment = {
             id: newUid('seg'),
@@ -2778,10 +3213,10 @@ function createTurnEventDispatcher(assistant: TurnItem): {
           };
           segs.push(startSeg);
           if (turnEl) upsertSegmentDomNode(turnEl, startSeg);
-          appendLog('tool', `TOOL CALL: ${baseLabel}`);
+          appendLog('tool', `[${thread.dialogId}] TOOL CALL: ${baseLabel}`);
         }
         schedulePersistDialogState(false);
-        maybeAutoScrollChat();
+        if (isVisible) maybeAutoScrollChat();
         break;
       }
       case 'raw': {
@@ -2796,13 +3231,15 @@ function createTurnEventDispatcher(assistant: TurnItem): {
         };
         appendLog('meta', `HTML MODIFIED ON DISK: ${ev.filePath} (backup=${ev.backupPath || 'none'})`);
         void reloadLeftHtmlTabPreserveScroll();
-        patchAssistantTurnExtrasDom(assistant);
+        if (isVisible) {
+          patchAssistantTurnExtrasDom(thread, assistant);
+          maybeAutoScrollChat();
+        }
         schedulePersistDialogState(true);
-        maybeAutoScrollChat();
         break;
       }
       case 'delta': {
-        markOpenThoughtsCompleted(assistant);
+        markOpenThoughtsCompleted(thread, assistant);
         assistant.text += ev.text;
 
         const lastSeg = segs[segs.length - 1];
@@ -2822,20 +3259,26 @@ function createTurnEventDispatcher(assistant: TurnItem): {
           }
         }
         schedulePersistDialogState(false);
-        maybeAutoScrollChat();
+        if (isVisible) {
+          maybeAutoScrollChat();
+        } else if (activeMainTab === 'threads') {
+          renderThreadsListView();
+        }
         break;
       }
       case 'error': {
         assistant.error = ev.message;
-        appendLog('err', `ERROR: ${ev.message}`);
-        patchAssistantTurnExtrasDom(assistant);
+        appendLog('err', `[${thread.dialogId}] ERROR: ${ev.message}`);
+        if (isVisible) {
+          patchAssistantTurnExtrasDom(thread, assistant);
+          maybeAutoScrollChat();
+        }
         schedulePersistDialogState(true);
-        maybeAutoScrollChat();
         break;
       }
       case 'done': {
         receivedDone = true;
-        if (ev.sessionId) sessionId = ev.sessionId;
+        if (ev.sessionId) thread.sessionId = ev.sessionId;
         if (ev.fullText && !assistant.text) {
           assistant.text = ev.fullText;
           const textSeg: TimelineSegment = {
@@ -2852,9 +3295,9 @@ function createTurnEventDispatcher(assistant: TurnItem): {
             if (turnEl) upsertSegmentDomNode(turnEl, s);
           }
         }
-        syncPillLabels();
+        if (isVisible) syncPillLabels();
         schedulePersistDialogState(true);
-        appendLog('meta', `<<< 本轮完成 (${assistant.text.length} chars)`);
+        appendLog('meta', `[${thread.dialogId}] <<< 本轮完成 (${assistant.text.length} chars)`);
         break;
       }
     }
@@ -2887,7 +3330,7 @@ async function consumeSseResponse(
           try {
             handleEvent(JSON.parse(jsonStr) as ChatStreamEvent);
           } catch {
-            // ignore malformed chunk
+            // ignore
           }
         }
       }
@@ -2895,18 +3338,67 @@ async function consumeSseResponse(
   }
 }
 
-async function reattachBackgroundTurnIfAny(dialogId: string): Promise<void> {
-  const lastTurn = turns[turns.length - 1];
-  if (!lastTurn || lastTurn.role !== 'assistant') return;
+async function reattachAllActiveBridgeStreams(): Promise<void> {
+  try {
+    const res = await chrome.runtime.sendMessage({ type: 'bridge:getActiveTurns' });
+    const serverTurns = Array.isArray(res?.turns)
+      ? (res.turns as {
+          dialogId: string;
+          agentId: string;
+          sessionId?: string;
+          titleHint?: string;
+          finished: boolean;
+        }[])
+      : [];
+    const serverByDialog = new Map(serverTurns.map((t) => [t.dialogId, t]));
+
+    for (const thr of threadsById.values()) {
+      const lastTurn = thr.turns[thr.turns.length - 1];
+      const serverInfo = serverByDialog.get(thr.dialogId);
+      if (serverInfo?.sessionId && serverInfo.agentId === thr.agentId && !thr.sessionId) {
+        thr.sessionId = serverInfo.sessionId;
+      }
+      if (
+        (lastTurn?.role === 'assistant' && lastTurn.streaming) ||
+        (serverInfo && !serverInfo.finished)
+      ) {
+        void reattachBackgroundTurnForThread(thr);
+      }
+    }
+  } catch {
+    for (const thr of threadsById.values()) {
+      const lastTurn = thr.turns[thr.turns.length - 1];
+      if (lastTurn?.role === 'assistant' && lastTurn.streaming) {
+        void reattachBackgroundTurnForThread(thr);
+      }
+    }
+  }
+}
+
+async function reattachBackgroundTurnForThread(thread: ConversationThread): Promise<void> {
+  let lastTurn = thread.turns[thread.turns.length - 1];
+  if (!lastTurn || lastTurn.role !== 'assistant') {
+    lastTurn = {
+      id: newUid('turn'),
+      role: 'assistant',
+      text: '',
+      thoughts: '',
+      steps: [],
+      segments: [],
+      streaming: true
+    };
+    thread.turns.push(lastTurn);
+  }
 
   const ac = new AbortController();
-  activeStreamAbort = ac;
-  setStreamingState(true);
+  streamAbortsByThreadId.set(thread.threadId, ac);
+  thread.streaming = true;
+  updateStreamingBadgesAndSendButton();
 
   try {
     const { baseUrl, headers } = await getBridgeAuthInfo();
     const resp = await fetch(
-      `${baseUrl}/api/chat/attach?dialogId=${encodeURIComponent(dialogId)}`,
+      `${baseUrl}/api/chat/attach?dialogId=${encodeURIComponent(thread.dialogId)}`,
       {
         method: 'GET',
         headers,
@@ -2920,41 +3412,46 @@ async function reattachBackgroundTurnIfAny(dialogId: string): Promise<void> {
       for (const s of lastTurn.segments || []) {
         if (s.kind === 'thought' || s.kind === 'tool') s.done = true;
       }
-      setStreamingState(false);
-      patchAssistantTurnExtrasDom(lastTurn);
-      schedulePersistDialogState(true);
       return;
     }
 
-    // Clear transient buffers on `lastTurn` and its timeline DOM before clean replay from Bridge
     lastTurn.text = '';
     lastTurn.thoughts = '';
     lastTurn.steps = [];
     lastTurn.segments = [];
     lastTurn.error = undefined;
     lastTurn.streaming = true;
-    const turnEl = chatView.querySelector(`[data-turn-id="${lastTurn.id}"]`) as HTMLElement | null;
-    const timelineEl = turnEl?.querySelector('.assistant-timeline') as HTMLElement | null;
-    if (timelineEl) timelineEl.innerHTML = '';
 
-    const dispatcher = createTurnEventDispatcher(lastTurn);
-    appendLog('meta', `已重连后台持续运行的对话流 (dialog=${dialogId})`);
+    if (activeThreadId === thread.threadId) {
+      const turnEl = chatView.querySelector(`[data-turn-id="${lastTurn.id}"]`) as HTMLElement | null;
+      const timelineEl = turnEl?.querySelector('.assistant-timeline') as HTMLElement | null;
+      if (timelineEl) timelineEl.innerHTML = '';
+    }
+
+    const dispatcher = createTurnEventDispatcher(thread, lastTurn);
+    appendLog('meta', `已重连后台持续运行的对话流 (dialog=${thread.dialogId})`);
     await consumeSseResponse(resp, dispatcher.handleEvent);
   } catch (err: any) {
     if (!ac.signal.aborted) {
       appendLog('err', `重连后台对话流异常: ${err?.message || err}`);
     }
   } finally {
-    activeStreamAbort = null;
+    streamAbortsByThreadId.delete(thread.threadId);
+    thread.streaming = false;
     lastTurn.streaming = false;
-    setStreamingState(false);
-    patchAssistantTurnExtrasDom(lastTurn);
+    updateStreamingBadgesAndSendButton();
+    if (activeThreadId === thread.threadId) {
+      patchAssistantTurnExtrasDom(thread, lastTurn);
+      maybeAutoScrollChat();
+    } else if (activeMainTab === 'threads') {
+      renderThreadsListView();
+    }
     schedulePersistDialogState(true);
-    maybeAutoScrollChat();
   }
 }
 
-async function executeStreamForAssistantTurn(
+async function executeStreamForThread(
+  thread: ConversationThread,
   payload: ChatTurnRequest,
   assistant: TurnItem,
   allowAutoRecover: boolean
@@ -2965,8 +3462,10 @@ async function executeStreamForAssistantTurn(
   );
 
   const ac = new AbortController();
-  activeStreamAbort = ac;
-  const dispatcher = createTurnEventDispatcher(assistant);
+  streamAbortsByThreadId.set(thread.threadId, ac);
+  thread.streaming = true;
+  updateStreamingBadgesAndSendButton();
+  const dispatcher = createTurnEventDispatcher(thread, assistant);
 
   let willAutoRetry = false;
   try {
@@ -2988,40 +3487,51 @@ async function executeStreamForAssistantTurn(
     if (!ac.signal.aborted) {
       if (allowAutoRecover && !dispatcher.wasDone() && assistant.text.length === 0) {
         assistant.waitingHint = '连接闪断，正在自动重连';
-        patchAssistantHeartbeatDom(assistant);
+        if (activeThreadId === thread.threadId) patchAssistantHeartbeatDom(assistant);
         appendLog('meta', `检测到连接闪断 (${err?.message || err})，正在等待 Bridge 恢复后自动续传...`);
         const online = await waitForBridgeOnline(4, 900);
         if (online && !ac.signal.aborted) {
           willAutoRetry = true;
           const resumedPayload: ChatTurnRequest = {
             ...payload,
-            sessionId: sessionId || payload.sessionId
+            sessionId: thread.sessionId || payload.sessionId
           };
           assistant.retryPayload = resumedPayload;
-          await executeStreamForAssistantTurn(resumedPayload, assistant, false);
+          await executeStreamForThread(thread, resumedPayload, assistant, false);
           return;
         }
       }
       assistant.error = `流式连接中断: ${err?.message || String(err)}`;
       appendLog('err', assistant.error);
     } else {
-      appendLog('meta', '已手动停止当前生成');
+      appendLog('meta', `[${thread.dialogId}] 已手动停止当前生成`);
     }
   } finally {
     if (!willAutoRetry) {
-      activeStreamAbort = null;
+      streamAbortsByThreadId.delete(thread.threadId);
+      thread.streaming = false;
       assistant.streaming = false;
-      const turnEl = chatView.querySelector(`[data-turn-id="${assistant.id}"]`) as HTMLElement | null;
+      const isVisible = activeThreadId === thread.threadId;
+      const turnEl = isVisible
+        ? (chatView.querySelector(`[data-turn-id="${assistant.id}"]`) as HTMLElement | null)
+        : null;
       for (const s of assistant.segments || []) {
         if ((s.kind === 'thought' || s.kind === 'tool') && !s.done) {
           s.done = true;
           if (turnEl) upsertSegmentDomNode(turnEl, s);
         }
       }
-      setStreamingState(false);
-      patchAssistantTurnExtrasDom(assistant);
+      updateStreamingBadgesAndSendButton();
+      if (isVisible) {
+        connText.textContent = thread.sessionId
+          ? `续聊 #${thread.sessionId.slice(0, 6)}`
+          : '已就绪';
+        patchAssistantTurnExtrasDom(thread, assistant);
+        maybeAutoScrollChat();
+      } else if (activeMainTab === 'threads') {
+        renderThreadsListView();
+      }
       schedulePersistDialogState(true);
-      maybeAutoScrollChat();
     }
   }
 }
@@ -3037,7 +3547,10 @@ async function reloadLeftHtmlTabPreserveScroll(): Promise<void> {
   }
 }
 
-async function undoDirectHtmlEdit(turn: TurnItem): Promise<void> {
+async function undoDirectHtmlEdit(
+  thread: ConversationThread,
+  turn: TurnItem
+): Promise<void> {
   if (!turn.htmlEdit?.backupPath || turn.htmlEdit.undone) return;
   try {
     const { baseUrl, headers } = await getBridgeAuthInfo();
@@ -3056,7 +3569,7 @@ async function undoDirectHtmlEdit(turn: TurnItem): Promise<void> {
     turn.htmlEdit.undone = true;
     appendLog('meta', `已撤销 HTML 原地修改并恢复备份: ${turn.htmlEdit.backupPath}`);
     await reloadLeftHtmlTabPreserveScroll();
-    patchAssistantTurnExtrasDom(turn);
+    patchAssistantTurnExtrasDom(thread, turn);
     schedulePersistDialogState(true);
   } catch (err: any) {
     alert(`撤销修改失败: ${err?.message || err}`);
@@ -3064,20 +3577,14 @@ async function undoDirectHtmlEdit(turn: TurnItem): Promise<void> {
 }
 
 async function applyAnswerDirectlyIntoHtmlViaCli(question: string): Promise<void> {
-  if (isStreaming) return;
+  const cur = getActiveThread();
+  if (cur.streaming) return;
   readOnlyMode = false;
   hasExplicitReadOnlyPref = true;
   await chrome.storage.local.set({ userReadOnlyPref: false });
   syncPillLabels();
   promptInput.value = `请把刚才关于「${question.slice(0, 60)}」的绘图/表格与详细拆解，按照当前本地 HTML 页面原有的排版样式直接原地写入我选中的章节中（不要破坏其余内容）。`;
   await sendTurn();
-}
-
-function setStreamingState(streaming: boolean): void {
-  isStreaming = streaming;
-  btnSend.classList.toggle('stop', streaming);
-  btnSend.title = streaming ? '停止生成' : '发送 (Enter)';
-  btnSend.innerHTML = streaming ? STOP_ICON : SEND_ICON;
 }
 
 // --- Sticky-Note Sheet & Fast AI Distillation ---
@@ -3108,8 +3615,9 @@ function stopActiveDistill(): void {
 function buildInstantNoteDraft(
   selectedText: string,
   question: string,
-  answerMd: string
+  rawAnswerMd: string
 ): DistilledNoteDraft {
+  const answerMd = compactDisplayPathsInText(rawAnswerMd);
   const cleanQ = question.replace(/\s+/g, ' ').trim();
   const cleanSel = selectedText.replace(/\s+/g, ' ').trim();
 
@@ -3125,10 +3633,14 @@ function buildInstantNoteDraft(
         ? `拆解：${cleanSel.slice(0, 38)}${cleanSel.length > 38 ? '...' : ''}`
         : shortTitle;
 
-  const srcMatch = answerMd.match(
-    /\b([A-Za-z0-9_./-]+\.(?:java|ts|tsx|js|py|go|rs|cpp|c|xml|yaml|yml|sql|kt)):(\d+(?:-\d+)?)\b/
-  );
-  const sourceBadge = srcMatch ? `${srcMatch[1]}:${srcMatch[2]}` : '';
+  const srcMatch =
+    answerMd.match(
+      /`([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)*\.[A-Z][A-Za-z0-9_]*):(\d+(?:-\d+)?)`/
+    ) ||
+    answerMd.match(
+      /\b([A-Za-z0-9_./-]+\.(?:java|ts|tsx|js|py|go|rs|cpp|c|xml|yaml|yml|sql|kt)):(\d+(?:-\d+)?)\b/
+    );
+  const sourceBadge = srcMatch ? compactDisplaySourceRef(`${srcMatch[1]}:${srcMatch[2]}`) : '';
 
   const contentLines = answerMd
     .split(/\r?\n/)
@@ -3176,11 +3688,12 @@ async function openPinSheet(
   answerMd: string,
   aiDistill: boolean
 ): Promise<void> {
-  const recentUserAnchor = [...turns]
+  const cur = getActiveThread();
+  const recentUserAnchor = [...cur.turns]
     .reverse()
     .find((t) => t.role === 'user' && t.attachedAnchor?.exact)?.attachedAnchor;
   const pinAnchor = activeAnchor || lastInferredCropAnchor || recentUserAnchor || null;
-  if (!editingNoteId && !pinAnchor) {
+  if (!cur.editingNoteId && !pinAnchor) {
     alert('请先在左侧页面划词、点选节点或框选网页截图定位一个段落，再钉入便签。');
     return;
   }
@@ -3235,10 +3748,10 @@ async function openPinSheet(
         proxyOverride,
         templateId: config?.defaultTemplateId,
         repoAliases: cleanRepoAliases,
-        sessionId,
+        sessionId: cur.sessionId,
         selectedText: activeAnchor?.exact || '',
         question,
-        answerMarkdown: answerMd
+        answerMarkdown: compactDisplayPathsInText(answerMd)
       }),
       signal: ac.signal
     });
@@ -3277,9 +3790,9 @@ async function openPinSheet(
 function fillDraft(d: DistilledNoteDraft): void {
   draftBadgeTitle.value = d.badgeTitle || '源码便签';
   draftCardTitle.value = d.cardTitle || d.badgeTitle || '源码便签';
-  draftSource.value = d.sourceBadge || '';
-  draftLead.value = d.leadHtml || '';
-  draftBody.value = d.bodyHtml || '';
+  draftSource.value = d.sourceBadge ? compactDisplaySourceRef(d.sourceBadge) : '';
+  draftLead.value = d.leadHtml ? compactDisplayPathsInText(d.leadHtml) : '';
+  draftBody.value = d.bodyHtml ? compactDisplayPathsInText(d.bodyHtml) : '';
 }
 
 const hideSheet = () => {
@@ -3298,25 +3811,27 @@ btnConfirmPin.addEventListener('click', async () => {
     return;
   }
 
+  const cur = getActiveThread();
   const now = new Date().toISOString();
-  const noteId = editingNoteId || `note-pa-${Date.now().toString(36)}`;
+  const noteId = cur.editingNoteId || `note-pa-${Date.now().toString(36)}`;
   const theme = (draftTheme.value as NoteTheme) || 'amber';
-  const mode = editingNoteId ? 'update' : 'insert';
+  const mode = cur.editingNoteId ? 'update' : 'insert';
   const cleanRepoAlias =
     selectedRepoAlias && selectedRepoAlias !== HTML_DIR_WORKSPACE_ALIAS
       ? selectedRepoAlias
       : undefined;
 
+  const rawBadgeSrc = draftSource.value.trim();
   const note: StickyNotePayload = {
     id: noteId,
     badgeTitle: draftBadgeTitle.value.trim() || '源码便签',
     cardTitle: draftCardTitle.value.trim() || draftBadgeTitle.value.trim() || '源码便签',
-    sourceBadge: draftSource.value.trim() || undefined,
-    leadHtml: draftLead.value.trim() || undefined,
-    bodyHtml: draftBody.value.trim() || '<p></p>',
+    sourceBadge: rawBadgeSrc ? compactDisplaySourceRef(rawBadgeSrc) : undefined,
+    leadHtml: draftLead.value.trim() ? compactDisplayPathsInText(draftLead.value.trim()) : undefined,
+    bodyHtml: compactDisplayPathsInText(draftBody.value.trim() || '<p></p>'),
     anchor: activeAnchor || { exact: '', prefix: '', suffix: '' },
-    agentId: selectedAgentId,
-    sessionId,
+    agentId: cur.agentId,
+    sessionId: cur.sessionId,
     repoAlias: cleanRepoAlias,
     theme,
     createdAt: now,
@@ -3359,7 +3874,8 @@ btnConfirmPin.addEventListener('click', async () => {
   }
 });
 
-function renderMarkdown(md: string, forStickyNote = false): string {
+function renderMarkdown(rawMd: string, forStickyNote = false): string {
+  const md = compactDisplayPathsInText(rawMd);
   const escaped = escapeHtml(md);
   const codeBlocks: string[] = [];
   const tokenized = escaped.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_m, lang, code) => {
@@ -3383,7 +3899,7 @@ function renderMarkdown(md: string, forStickyNote = false): string {
         if (/^https?:\/\//i.test(href)) {
           return `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
         }
-        return `<code>${label}</code>`;
+        return `<code>${compactDisplaySourceRef(href) || label}</code>`;
       });
 
   const rawLines = tokenized.split(/\r?\n/);

@@ -1,6 +1,6 @@
 {
   "name": "@pin-agent/bridge",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Local daemon bridging Chrome HTML pages with local CLI agents (agy, claude, opencode, gemini, codex) with on-demand proxy isolation and surgical HTML write-back.",
   "type": "module",
   "main": "./dist/index.js",

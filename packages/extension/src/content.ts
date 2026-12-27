@@ -1,7 +1,6 @@
 import {
   PIN_AGENT_STYLE_ID,
   SELF_CONTAINED_CSS,
-  SELF_CONTAINED_JS,
   renderStickyNoteCardHtml
 } from '@pin-agent/html-runtime';
 import type { StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
@@ -64,20 +63,13 @@ interface PickCandidate {
   document.getElementById('pin-agent-ext-host')?.remove();
   document.documentElement.dataset.pinAgentExt = 'active';
 
-  if (!document.getElementById(PIN_AGENT_STYLE_ID)) {
-    const style = document.createElement('style');
-    style.id = PIN_AGENT_STYLE_ID;
-    style.textContent = SELF_CONTAINED_CSS;
-    (document.head || document.documentElement).appendChild(style);
+  let runtimeStyleEl = document.getElementById(PIN_AGENT_STYLE_ID) as HTMLStyleElement | null;
+  if (!runtimeStyleEl) {
+    runtimeStyleEl = document.createElement('style');
+    runtimeStyleEl.id = PIN_AGENT_STYLE_ID;
+    (document.head || document.documentElement).appendChild(runtimeStyleEl);
   }
-  if (!(window as any).__PIN_AGENT_RUNTIME_ACTIVE__) {
-    try {
-      const fn = new Function(SELF_CONTAINED_JS);
-      fn();
-    } catch {
-      // ignore strict CSP
-    }
-  }
+  runtimeStyleEl.textContent = SELF_CONTAINED_CSS;
 
   let pendingRange: Range | null = null;
   let pendingHtmlMountTarget: Element | null = null;
@@ -105,6 +97,7 @@ interface PickCandidate {
     if (signal.aborted) return;
     lifecycleAbort.abort();
     document.body.style.cursor = '';
+    delete document.documentElement.dataset.pinAgentExt;
     host.remove();
   }
   (window as any).__PIN_AGENT_TEARDOWN__ = teardownSelf;
@@ -1015,94 +1008,328 @@ interface PickCandidate {
     return h?.textContent?.replace(/\s+/g, ' ').trim() || '';
   }
 
-  document.addEventListener(
-    'pin-agent:followup',
-    (e: any) => {
-      if (!isContextValid()) return;
-      const detail = e.detail || {};
-      const noteEl = detail.noteId ? document.getElementById(detail.noteId) : null;
-      const noteTitle =
-        noteEl?.querySelector('.sticky-note-title')?.textContent?.trim() || detail.noteId;
+  // ==========================================================================
+  // Direct MV3-Safe Sticky-Note & Floating Dock Delegation (No eval / No cross-world CustomEvent.detail loss!)
+  // ==========================================================================
 
-      void safeRuntimeSend({
-        type: 'ext:openSidePanelWithContext',
-        context: {
-          fileUrl: location.href,
-          pageTitle: document.title,
-          followup: {
-            noteId: detail.noteId,
-            agentId: detail.agentId,
-            sessionId: detail.sessionId,
-            repoAlias: detail.repoAlias,
-            noteTitle
+  function resolveNoteTargetForTrigger(btn: HTMLElement): HTMLElement | null {
+    const noteId = btn.getAttribute('data-note');
+    const canonical = noteId ? (document.getElementById(noteId) as HTMLElement | null) : null;
+    if (!canonical || !noteId) return null;
+
+    const hostBlock = btn.closest(
+      'li, .qa-layer, p, .pillar-best, blockquote, td, .diagram-box, figure, section, article, div'
+    );
+    if (
+      btn.nextElementSibling === canonical ||
+      (hostBlock && (hostBlock.contains(canonical) || hostBlock.nextElementSibling === canonical))
+    ) {
+      return canonical;
+    }
+
+    const anyBtn = btn as any;
+    if (!anyBtn._cloneNote || !(anyBtn._cloneNote as HTMLElement).isConnected) {
+      const clone = canonical.cloneNode(true) as HTMLElement;
+      clone.removeAttribute('id');
+      clone.classList.add('sticky-note-clone');
+      clone.setAttribute('data-source-note', noteId);
+      clone.hidden = true;
+      if (hostBlock && hostBlock.tagName === 'P') {
+        hostBlock.insertAdjacentElement('afterend', clone);
+      } else if (hostBlock) {
+        hostBlock.appendChild(clone);
+      } else {
+        btn.insertAdjacentElement('afterend', clone);
+      }
+      anyBtn._cloneNote = clone;
+    }
+    return anyBtn._cloneNote as HTMLElement;
+  }
+
+  function collapseStickyNoteElement(noteEl: HTMLElement): void {
+    noteEl.hidden = true;
+    const noteId = noteEl.id || noteEl.getAttribute('data-source-note') || '';
+    if (noteId) {
+      document.querySelectorAll(`button[data-note="${CSS.escape(noteId)}"]`).forEach((b) => {
+        const anyB = b as any;
+        if (noteEl.classList.contains('sticky-note-clone')) {
+          if (anyB._cloneNote === noteEl) {
+            b.classList.remove('is-open');
+            b.setAttribute('aria-expanded', 'false');
           }
+        } else if (!anyB._cloneNote) {
+          b.classList.remove('is-open');
+          b.setAttribute('aria-expanded', 'false');
         }
       });
-    },
-    { signal }
-  );
+    }
+  }
 
+  function renderPinAgentDock(): void {
+    const notes = Array.from(
+      document.querySelectorAll('.sticky-note[id], .pa-sticky-note[id]')
+    ) as HTMLElement[];
+    let existing = document.getElementById('pin-agent-dock');
+    if (notes.length === 0) {
+      existing?.remove();
+      return;
+    }
+    if (!existing) {
+      existing = document.createElement('div');
+      existing.id = 'pin-agent-dock';
+      existing.className = 'pa-dock';
+      existing.innerHTML =
+        '<div class="pa-dock-panel" hidden>' +
+        '<div class="pa-dock-header">' +
+        '<span class="pa-dock-title">📌 本页便签目录</span>' +
+        '<button type="button" class="pa-dock-action" data-open="false">全部展开</button>' +
+        '</div>' +
+        '<div class="pa-dock-list"></div>' +
+        '</div>' +
+        '<button type="button" class="pa-dock-toggle">🗂️ 便签 (<span class="pa-dock-count">0</span>)</button>';
+      document.body.appendChild(existing);
+
+      const toggleBtn = existing.querySelector('.pa-dock-toggle') as HTMLButtonElement;
+      const panel = existing.querySelector('.pa-dock-panel') as HTMLDivElement;
+      const allBtn = existing.querySelector('.pa-dock-action') as HTMLButtonElement;
+
+      toggleBtn.addEventListener('click', () => {
+        panel.hidden = !panel.hidden;
+      });
+      allBtn.addEventListener('click', () => {
+        const openNow = allBtn.dataset.open !== 'true';
+        allBtn.dataset.open = openNow ? 'true' : 'false';
+        allBtn.textContent = openNow ? '全部收起' : '全部展开';
+        document
+          .querySelectorAll('.sticky-note[id], .pa-sticky-note[id]')
+          .forEach((n) => ((n as HTMLElement).hidden = !openNow));
+        document
+          .querySelectorAll('.note-ref[data-note], .pa-note-ref[data-note]')
+          .forEach((b) => {
+            b.classList.toggle('is-open', openNow);
+            b.setAttribute('aria-expanded', openNow ? 'true' : 'false');
+          });
+      });
+    }
+
+    const countEl = existing.querySelector('.pa-dock-count');
+    if (countEl) countEl.textContent = String(notes.length);
+    const list = existing.querySelector('.pa-dock-list');
+    if (!list) return;
+    list.innerHTML = '';
+
+    notes.forEach((noteEl, idx) => {
+      const id = noteEl.id;
+      const refBtn = document.querySelector(`button[data-note="${CSS.escape(id)}"]`);
+      const titleEl = noteEl.querySelector('.sticky-note-title');
+      const label = refBtn
+        ? (refBtn.textContent || '').replace('▾', '').trim()
+        : titleEl
+          ? (titleEl.textContent || '').trim()
+          : `便签 #${idx + 1}`;
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'pa-dock-item';
+      item.textContent = label;
+      item.addEventListener('click', () => {
+        revealCollapsedAncestors(noteEl);
+        noteEl.hidden = false;
+        if (refBtn) {
+          refBtn.classList.add('is-open');
+          refBtn.setAttribute('aria-expanded', 'true');
+          refBtn.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        } else {
+          noteEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+        const mark = document.querySelector(`mark.pa-highlight[data-note="${CSS.escape(id)}"]`);
+        if (mark) {
+          mark.classList.remove('pa-flash');
+          void (mark as HTMLElement).offsetWidth;
+          mark.classList.add('pa-flash');
+        }
+      });
+      list.appendChild(item);
+    });
+  }
+
+  // Capture-phase delegation for PinAgent sticky notes (works 100% on hot-mounted, reloaded, cloned, and Skill-inserted notes!)
   document.addEventListener(
-    'pin-agent:delete',
-    async (e: any) => {
+    'click',
+    async (e) => {
       if (!isContextValid()) return;
-      const noteId = e.detail?.noteId;
-      if (!noteId) return;
-      if (!confirm('确定要从本地 HTML 文件中移除这张便签吗？（自动保留 .pin-backup 备份）')) {
+      if (pickerActive || cropActive || e.composedPath().includes(host)) return;
+      const rawTarget = e.target;
+      const el =
+        rawTarget instanceof Element
+          ? rawTarget
+          : (rawTarget as Node | null)?.parentElement || null;
+      if (!el) return;
+
+      // 1. Delete sticky note button (`.pa-btn-delete`)
+      const deleteBtn = el.closest('.pa-btn-delete') as HTMLElement | null;
+      if (deleteBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const noteEl = deleteBtn.closest('.pa-sticky-note, .sticky-note') as HTMLElement | null;
+        const noteId = noteEl?.id || noteEl?.getAttribute('data-source-note') || '';
+        if (!noteId) return;
+        if (!window.confirm('确定要从本地 HTML 文件中移除这张便签吗？（自动保留 .pin-backup 备份）')) {
+          return;
+        }
+        const res = await safeRuntimeSend({
+          type: 'bridge:saveHtml',
+          payload: {
+            filePath: location.href,
+            mode: 'delete',
+            note: {
+              id: noteId,
+              badgeTitle: '',
+              cardTitle: '',
+              bodyHtml: '',
+              anchor: { exact: '', prefix: '', suffix: '' },
+              agentId: '',
+              createdAt: '',
+              updatedAt: ''
+            }
+          }
+        });
+        if (res?.ok) {
+          document.getElementById(noteId)?.remove();
+          document
+            .querySelectorAll(`.sticky-note-clone[data-source-note="${CSS.escape(noteId)}"]`)
+            .forEach((c) => c.remove());
+          document
+            .querySelectorAll(`button[data-note="${CSS.escape(noteId)}"]`)
+            .forEach((b) => {
+              const parentPins = b.parentElement;
+              b.remove();
+              if (parentPins?.classList.contains('pa-diagram-pins') && parentPins.children.length === 0) {
+                parentPins.remove();
+              }
+            });
+          document
+            .querySelectorAll(`mark.pa-highlight[data-note="${CSS.escape(noteId)}"]`)
+            .forEach((m) => {
+              m.replaceWith(...Array.from(m.childNodes));
+            });
+          renderPinAgentDock();
+          showToast('🗑️ 已从本地 HTML 移除该便签');
+        } else if (res) {
+          showToast(`移除失败: ${res?.error || 'unknown'}`);
+        }
         return;
       }
-      const res = await safeRuntimeSend({
-        type: 'bridge:saveHtml',
-        payload: {
-          filePath: location.href,
-          mode: 'delete',
-          note: {
-            id: noteId,
-            badgeTitle: '',
-            cardTitle: '',
-            bodyHtml: '',
-            anchor: { exact: '', prefix: '', suffix: '' },
-            agentId: '',
-            createdAt: '',
-            updatedAt: ''
+
+      // 2. Follow-up button (`.pa-btn-followup`)
+      const followupBtn = el.closest('.pa-btn-followup') as HTMLElement | null;
+      if (followupBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const noteEl = followupBtn.closest('.pa-sticky-note, .sticky-note') as HTMLElement | null;
+        const noteId = noteEl?.id || noteEl?.getAttribute('data-source-note') || '';
+        if (!noteId) return;
+        const canonical = document.getElementById(noteId) || noteEl;
+        const srcBadgeText = canonical?.querySelector('.sticky-note-src')?.textContent || '';
+        const rawTitle = canonical?.querySelector('.sticky-note-title')?.textContent || noteId;
+        const noteTitle = rawTitle.replace(srcBadgeText, '').replace(/^📌\s*/, '').trim() || noteId;
+
+        void safeRuntimeSend({
+          type: 'ext:openSidePanelWithContext',
+          context: {
+            fileUrl: location.href,
+            pageTitle: document.title,
+            followup: {
+              noteId,
+              agentId: canonical?.getAttribute('data-agent') || '',
+              sessionId: canonical?.getAttribute('data-session-id') || '',
+              repoAlias: canonical?.getAttribute('data-repo') || '',
+              noteTitle
+            }
           }
-        }
-      });
-      if (res?.ok) {
-        document.getElementById(noteId)?.remove();
-        document.querySelectorAll(`button[data-note="${noteId}"]`).forEach((b) => b.remove());
-        document.querySelectorAll(`mark.pa-highlight[data-note="${noteId}"]`).forEach((m) => {
-          m.replaceWith(...Array.from(m.childNodes));
         });
-        if (typeof (window as any).__PIN_AGENT_REFRESH__ === 'function') {
-          (window as any).__PIN_AGENT_REFRESH__();
+        return;
+      }
+
+      // 3. Source file:line badge jump to IDE (`.sticky-note-src` inside `.pa-sticky-note`)
+      const srcBadge = el.closest(
+        '.pa-sticky-note .sticky-note-src, .sticky-note-clone .sticky-note-src'
+      ) as HTMLElement | null;
+      if (srcBadge) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const source = (srcBadge.textContent || '').trim();
+        if (!source) return;
+        const noteEl = srcBadge.closest('.pa-sticky-note, .sticky-note') as HTMLElement | null;
+        const repoAlias = noteEl?.getAttribute('data-repo') || '';
+        const res = await safeRuntimeSend({
+          type: 'bridge:openIde',
+          payload: { source, repoAlias }
+        });
+        if (res?.ok) {
+          showToast(`已在 ${res.ide} 打开 ${source}`);
+        } else if (res) {
+          showToast(`打开源码提示: ${res?.error || '请先关联本地工作目录'}`);
         }
-        showToast('已从本地 HTML 移除该便签');
-      } else if (res) {
-        showToast(`移除失败: ${res?.error || 'unknown'}`);
+        return;
+      }
+
+      // 4. Close / Collapse button (`.sticky-note-close` inside `.pa-sticky-note` or `.sticky-note-clone`)
+      const closeBtn = el.closest(
+        '.pa-sticky-note .sticky-note-close, .sticky-note-clone .sticky-note-close'
+      ) as HTMLElement | null;
+      if (closeBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const noteEl = closeBtn.closest('.pa-sticky-note, .sticky-note') as HTMLElement | null;
+        if (noteEl) collapseStickyNoteElement(noteEl);
+        return;
+      }
+
+      // 5. Inline `📌` trigger capsule (`.pa-note-ref[data-note]`)
+      const refBtn = el.closest('.pa-note-ref[data-note]') as HTMLElement | null;
+      if (refBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const targetNote = resolveNoteTargetForTrigger(refBtn);
+        if (!targetNote) return;
+        const willOpen = targetNote.hidden;
+        targetNote.hidden = !willOpen;
+        refBtn.classList.toggle('is-open', willOpen);
+        refBtn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+        return;
+      }
+    },
+    { capture: true, signal }
+  );
+
+  // Fallback bubble listener: if an AI skill inserted a bare `.sticky-note` without `.pa-sticky-note`
+  // and the page's static script hadn't bound `.sticky-note-close` on it, collapse it cleanly!
+  document.addEventListener(
+    'click',
+    (e) => {
+      if (e.defaultPrevented || !isContextValid()) return;
+      const el = e.target instanceof Element ? e.target : null;
+      const bareClose = el?.closest('.sticky-note .sticky-note-close') as HTMLElement | null;
+      if (bareClose) {
+        const noteEl = bareClose.closest('.sticky-note') as HTMLElement | null;
+        if (noteEl && !noteEl.hidden) {
+          collapseStickyNoteElement(noteEl);
+        }
       }
     },
     { signal }
   );
 
-  document.addEventListener(
-    'pin-agent:open-source',
-    async (e: any) => {
-      if (!isContextValid()) return;
-      const { source, repoAlias } = e.detail || {};
-      if (!source) return;
-      const res = await safeRuntimeSend({
-        type: 'bridge:openIde',
-        payload: { source, repoAlias }
-      });
-      if (res?.ok) {
-        showToast(`已在 ${res.ide} 打开 ${source}`);
-      } else if (res) {
-        showToast(`打开源码提示: ${res?.error || '请先在设置页关联仓库'}`);
-      }
-    },
-    { signal }
-  );
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', renderPinAgentDock, { once: true, signal });
+  } else {
+    renderPinAgentDock();
+  }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (signal.aborted || !isContextValid()) return false;
@@ -1227,7 +1454,7 @@ interface PickCandidate {
     } else {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'note-ref pa-note-ref is-open';
+      btn.className = 'pa-note-ref is-open';
       btn.setAttribute('data-note', note.id);
       btn.setAttribute('aria-expanded', 'true');
       btn.innerHTML = `📌 ${note.badgeTitle.replace(/^📌\s*/, '')} <span class="note-arrow">▾</span>`;
@@ -1271,9 +1498,7 @@ interface PickCandidate {
       newCardEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
 
-    if (typeof (window as any).__PIN_AGENT_REFRESH__ === 'function') {
-      (window as any).__PIN_AGENT_REFRESH__();
-    }
+    renderPinAgentDock();
   }
 
   let spotlightTimer: number | null = null;

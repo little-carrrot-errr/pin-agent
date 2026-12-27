@@ -2,6 +2,7 @@ export * from './config-store.js';
 export * from './discover.js';
 export * from './finder-picker.js';
 export * from './model-catalog.js';
+export * from './path-compactor.js';
 export * from './proxy.js';
 export * from './session-history.js';
 export * from './cli-runner.js';

@@ -629,19 +629,17 @@ export function resolveEffectiveModelAndEffort(
         ? normalizeEffortKey(agent.effort)
         : '';
 
-  if (!rawModel && !rawEffort) {
-    return {};
-  }
-
   const kind = detectCliKind(agent);
 
-  // For Antigravity (`agy`), effort is encoded directly into the model variant slug (e.g. `gemini-4-neon-xhigh`)
+  // For Antigravity (`agy`), effort is encoded directly into the model variant slug (e.g. `gemini-4-neon-xhigh`).
+  // Always resolve an explicit `--model=<slug>` fallback from catalog/settings (e.g. `gemini-4-carbon-high`)
+  // even when user leaves Model & Effort on "默认", so `agy` never fails with `plan model not specified` if remote `loadCodeAssist` times out over proxy!
   if (kind === 'agy' || (catalog && !catalog.supportsSeparateEffortFlag)) {
     const families =
       catalog?.families || parseAgyModelsOutput(AGY_FALLBACK_LINES, agent.model).families;
 
-    // 1. User selected a model family (or default family + explicit effort override)
-    const targetFamilyId = rawModel || catalog?.cliDefaultFamilyId || '';
+    // 1. User selected a model family (or default family from settings.json / fallback)
+    const targetFamilyId = rawModel || catalog?.cliDefaultFamilyId || 'gemini-4-carbon';
     const fam = families.find(
       (f) =>
         f.id.toLowerCase() === targetFamilyId.toLowerCase() ||
@@ -653,7 +651,11 @@ export function resolveEffectiveModelAndEffort(
       if (fam.efforts.length === 0) {
         return { modelArg: fam.modelId || fam.id };
       }
-      const wantEffort = rawEffort || fam.defaultEffort || 'high';
+      const wantEffort =
+        rawEffort ||
+        (!rawModel && catalog?.cliDefaultEffort ? catalog.cliDefaultEffort : '') ||
+        fam.defaultEffort ||
+        'high';
       const matchedEffort =
         fam.efforts.find((e) => e.id === wantEffort) ||
         fam.efforts.find((e) => e.id === 'high') ||
@@ -676,6 +678,10 @@ export function resolveEffectiveModelAndEffort(
       return { modelArg: rawModel };
     }
 
+    return { modelArg: 'gemini-4-carbon-high' };
+  }
+
+  if (!rawModel && !rawEffort) {
     return {};
   }
 

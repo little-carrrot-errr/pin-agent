@@ -8,6 +8,8 @@ import {
   renderInlineAnchorHtml,
   renderStickyNoteCardHtml
 } from '@pin-agent/html-runtime';
+import { compactPathsInText, compactSourceReference } from './path-compactor.js';
+
 import type { NoteTheme, StickyNotePayload, TextQuoteAnchor } from '@pin-agent/shared';
 
 const ENTITY_MAP: Record<string, string> = {
@@ -322,25 +324,124 @@ function findEnclosingSvgSafeAfterOffset(rawHtml: string, rawStart: number): num
   return svgEnd;
 }
 
+const VOID_HTML_TAGS = new Set([
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr'
+]);
+
+const INLINE_HTML_TAGS = new Set([
+  'a',
+  'abbr',
+  'b',
+  'bdi',
+  'bdo',
+  'button',
+  'cite',
+  'code',
+  'data',
+  'del',
+  'dfn',
+  'em',
+  'i',
+  'ins',
+  'kbd',
+  'label',
+  'mark',
+  'q',
+  'rb',
+  'rp',
+  'rt',
+  'rtc',
+  'ruby',
+  's',
+  'samp',
+  'small',
+  'span',
+  'strong',
+  'sub',
+  'sup',
+  'time',
+  'u',
+  'var'
+]);
+
+const INSERT_AFTER_BLOCK_TAGS = new Set([
+  'p',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'summary',
+  'pre',
+  'dt',
+  'th'
+]);
+
 /**
- * Finds the cleanest HTML5-valid insertion point for `<div class="sticky-note pa-sticky-note">`:
- * - Inside `<li>...</li>`, `<td>...</td>`, `<blockquote>...</blockquote>`, or `<div class="qa-layer">...</div>`: right before closing tag
- * - Inside `<p>...</p>` or `<h1>..<h6>`: right AFTER `</p>` or `</hN>` (since `<div>` inside `<p>` is invalid HTML5!)
+ * Finds the cleanest HTML5-valid insertion point for `<div class="sticky-note pa-sticky-note">`
+ * using balanced tag-depth scanning from `afterOffset` so nested inline tags or `<div class="qa-layer">`
+ * containers never cause the sticky note to escape into a later chapter!
+ * - Inside container blocks (`<div>`, `<li>`, `<td>`, `<blockquote>`, `<dd>`, `<section>`, `<article>`): right BEFORE closing tag
+ * - Inside `<p>`, `<h1>..<h6>`, `<summary>`, `<pre>`: right AFTER closing tag (`<div>` inside `<p>` is invalid HTML5)
  */
 function findCardInsertionOffset(rawHtml: string, afterOffset: number): { offset: number; indent: string } {
-  const closeBlockRe = /<\/(li|p|h[1-6]|blockquote|td|dd)\s*>/gi;
-  closeBlockRe.lastIndex = afterOffset;
-  const m = closeBlockRe.exec(rawHtml);
-  if (m) {
+  const tagRe = /<\/?([a-zA-Z][a-zA-Z0-9-]*)\b[^>]*>/g;
+  tagRe.lastIndex = afterOffset;
+  let blockDepth = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = tagRe.exec(rawHtml)) !== null) {
+    const token = m[0];
     const tag = m[1].toLowerCase();
+    if (tag === 'script' || tag === 'style' || tag === 'svg') {
+      if (!token.startsWith('</') && !token.endsWith('/>')) {
+        const skipEnd = findBalancedElementEnd(rawHtml, m.index, tag);
+        if (skipEnd > m.index) {
+          tagRe.lastIndex = skipEnd;
+          continue;
+        }
+      }
+    }
+    if (VOID_HTML_TAGS.has(tag) || token.endsWith('/>') || INLINE_HTML_TAGS.has(tag)) {
+      continue;
+    }
+
+    const isClosing = token.startsWith('</');
+    if (!isClosing) {
+      blockDepth++;
+      continue;
+    }
+
+    if (blockDepth > 0) {
+      blockDepth--;
+      continue;
+    }
+
+    // `blockDepth === 0` closing block tag -> this is our exact enclosing HTML block container!
     const lineStart = rawHtml.lastIndexOf('\n', m.index) + 1;
     const indentMatch = rawHtml.slice(lineStart, m.index).match(/^[ \t]*/);
     const indent = indentMatch ? indentMatch[0] : '  ';
-    if (tag === 'p' || tag.startsWith('h')) {
-      return { offset: m.index + m[0].length, indent };
+
+    if (INSERT_AFTER_BLOCK_TAGS.has(tag)) {
+      return { offset: m.index + token.length, indent };
     }
     return { offset: m.index, indent: indent + '  ' };
   }
+
   return { offset: afterOffset, indent: '  ' };
 }
 
@@ -412,6 +513,15 @@ export function applyNotePatchToHtmlString(
     return removeNoteFromHtmlString(rawHtml, note.id);
   }
 
+  // Enforce zero absolute path leaks in sticky note badge & HTML body before patching disk!
+  const sanitizedNote: StickyNotePayload = {
+    ...note,
+    sourceBadge: note.sourceBadge ? compactSourceReference(note.sourceBadge) : note.sourceBadge,
+    leadHtml: note.leadHtml ? compactPathsInText(note.leadHtml) : note.leadHtml,
+    bodyHtml: compactPathsInText(note.bodyHtml)
+  };
+  note = sanitizedNote;
+
   // Update existing note in place if mode === 'update' or note ID already exists in file
   const existingCard = findElementRangeById(rawHtml, 'div', note.id);
   if (mode === 'update' || existingCard) {
@@ -430,7 +540,7 @@ export function applyNotePatchToHtmlString(
     const safeBadge = note.badgeTitle.replace(/^📌\s*/, '').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     updated = updated.replace(
       btnRe,
-      `<button type="button" class="note-ref pa-note-ref" data-note="${note.id}" aria-expanded="false">📌 ${safeBadge} <span class="note-arrow">▾</span></button>`
+      `<button type="button" class="pa-note-ref" data-note="${note.id}" aria-expanded="false">📌 ${safeBadge} <span class="note-arrow">▾</span></button>`
     );
     return ensureSelfContainedRuntimeInjected(updated);
   }

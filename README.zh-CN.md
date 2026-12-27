@@ -19,14 +19,15 @@
 ## ✨ 核心特性
 
 1. **Chrome 原生并排侧栏（`chrome.sidePanel`）+ 四种上下文输入方式**
-   - 原生浏览器分栏布局（左侧本地 HTML 自动窄屏重排、绝不遮挡正文），支持亮色 / 暗色主题与「对话 | CLI 日志」双视图。
+   - 原生浏览器分栏布局（左侧本地 HTML 自动窄屏重排、绝不遮挡正文），支持亮色 / 暗色主题与 **`对话 | 对话列表 | 日志`** 三段切换。
    - **四种输入方式自由组合**：① **划词即问**（悬浮毛玻璃胶囊 + 右键菜单）；② **全能 DOM / SVG 节点点选器**（支持平铺 `<rect>`+`<text>` 的内联 SVG 图表内部单框拾取，按 `↑` / `↓` 实时缩放选区层级）；③ **网页区域框选截图**（直接在左侧页面拖拽框选图表/表格/公式高清截图）；④ **`⌘V / Ctrl+V` 剪贴板粘贴截图、拖拽与上传图片**。
    - **引用片段一键回跳原 HTML 聚光灯定位**：输入框上方的待发送引用胶囊以及历史对话气泡中的引用条，均支持**单击直接平滑滚动回原 HTML 对应段落 / `<svg>` 图表节点并触发高亮聚光灯定位**（若目标位于折叠的 `<details>` 内会自动展开；若原标签页已关闭会自动重新打开）。
 2. **终端模型 & 思考强度实时下拉切换 + 原生 Finder 选工作目录 + Resume 历史对话**
    - **动态同步终端可用模型与思考强度**：自动探测并缓存 `agy models`、`~/.claude/settings.json`、`codex`、`opencode`、`gemini` 支持的模型家族与思考强度（`Low / Medium / High / XHigh / Max`），侧边栏底部胶囊随时下拉切换；对话中途切换模型或思考强度时自动携带 `sessionId` 无损续接上下文。
    - **一键唤起 macOS Finder 选择工作目录**：无需手动复制路径，在侧边栏「工作目录」下拉菜单或设置页点击 **`📂 唤起 Finder 选择工作目录...`**（或一键选择 **`📄 当前 HTML 文件所在目录`**），即可切换 CLI 工作目录并自动生成隐私安全别名。
    - **按工作目录 Resume 历史 CLI 对话（告别每次重开空白上下文）**：点击侧边栏顶部 **`🕘 历史会话`**，自动检索当前工作目录（及其父子关联目录）下 `agy`、`Claude Code`、`Codex` 等终端或侧边栏产生过的历史会话，支持关键词实时搜索；选中即可还原历史问答记录并无缝 `--resume` 共享原会话完整上下文！
-   - **收起侧边栏后台不断流**：提问后即使随手收起或关闭右侧边栏全屏阅读，后台守护桥仍会持续完成 CLI 流式推理与落盘；再次展开侧边栏即刻自动重连并完整回放/续传对话内容。
+   - **多对话列表查询与并发不断流自由切换**：顶部 **`对话列表`** 页支持按工作目录与关键词检索所有 CLI 历史对话及当前活跃会话；当会话 A 正在后台流式推理时，可随时新建或切换到会话 B 并行提问（顶部实时显示 `1 ⟳` 并发角标），切回会话 A 毫秒级无损续看完整流式输出，收起侧边栏后台同样不断流。
+   - **极简高信噪比回答 & `包名.类名:行号` 短路径引用**：内置回答与便签提炼规范自动剔除本机冗长绝对路径（`/Users/...`、`file:///...`），Java/Kotlin 类自动浓缩为 **`包名简写.类名:行号`**（如 `gateway.config.WebSocketConfig:142`），其他文件浓缩为短相对路径（如 `starter/pom.xml:58-76`），点击便签源码徽章依然一键模糊反解并直跳本地 IDE 对应行！
 3. **兼容任意主流终端 CLI Agent**
    - 开箱内置 **`Antigravity (agy)`**、**`Claude Code (claude / cc)`**、**`OpenCode (opencode)`**、**`Gemini CLI (gemini)`**、**`OpenAI Codex (codex)`** 适配器，并支持在设置页添加任意自定义 CLI 命令模板。
 3. **可视化按需 Proxy 中心（Per-CLI 进程级隔离 + 跨电脑自适应）**
@@ -83,7 +84,7 @@ pnpm start:bridge
 ### 第二步：在 Chrome 加载插件
 
 1. 打开 Chrome 地址栏输入 `chrome://extensions`，开启右上角 **「开发者模式」**；
-2. 点击 **「加载已解压的扩展程序」**，选择本仓库下的 `packages/extension/dist` 目录（或直接前往 [GitHub Releases](https://github.com/little-carrrot-errr/pin-agent/releases) 下载最新 `pin-agent-chrome-extension-v0.5.0.zip` 解压后加载）；
+2. 点击 **「加载已解压的扩展程序」**，选择本仓库下的 `packages/extension/dist` 目录（或直接前往 [GitHub Releases](https://github.com/little-carrrot-errr/pin-agent/releases) 下载最新 `pin-agent-chrome-extension-v0.6.0.zip` 解压后加载）；
 3. 点击 PinAgent 卡片的 **「详情」**，打开 **「允许访问文件网址 (Allow access to file URLs)」** 开关（Chrome 访问本地 `file://` HTML 必需）。
 
 ### 第三步：可视化配置代理与本地代码仓库

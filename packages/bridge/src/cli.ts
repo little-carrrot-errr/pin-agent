@@ -313,8 +313,22 @@ async function main(): Promise<void> {
 `;
       await fs.writeFile(plistPath, plistXml, 'utf8');
       await execFileAsync('launchctl', ['bootout', `gui/${uid}/${LAUNCHD_LABEL}`]).catch(() => {});
-      await execFileAsync('launchctl', ['bootstrap', `gui/${uid}`, plistPath]);
-      await execFileAsync('launchctl', ['kickstart', '-k', `gui/${uid}/${LAUNCHD_LABEL}`]).catch(() => {});
+      let bootstrapped = false;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt > 0) await new Promise((r) => setTimeout(r, 400));
+        try {
+          await execFileAsync('launchctl', ['bootstrap', `gui/${uid}`, plistPath]);
+          bootstrapped = true;
+          break;
+        } catch {
+          // launchd may still be tearing down previous job or already loaded
+        }
+      }
+      if (!bootstrapped) {
+        await execFileAsync('launchctl', ['kickstart', '-k', `gui/${uid}/${LAUNCHD_LABEL}`]);
+      } else {
+        await execFileAsync('launchctl', ['kickstart', '-k', `gui/${uid}/${LAUNCHD_LABEL}`]).catch(() => {});
+      }
       console.log(`✅ Installed & started persistent macOS LaunchAgent (${LAUNCHD_LABEL})`);
       console.log(`   Plist : ${plistPath}`);
       console.log(`   Logs  : ${path.join(logDir, 'bridge.log')}`);
