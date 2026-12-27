@@ -191,12 +191,10 @@ export function composeContextualPrompt(
       : `（侧栏只读对话模式 · 未绑定外部代码仓库：请直接基于下方段落/截图与技术原理精炼作答，切勿扫描或修改本地 HTML 文件。）\n${conciseRule}`
     : opts.htmlLocation
       ? [
-          '【✏️ 当前已开启「可改 HTML」直编模式 — 允许直接原地修改左侧本地 HTML 文件】：',
-          `- 目标 HTML 文件绝对路径：${opts.htmlLocation.absPath}（共 ${opts.htmlLocation.totalLines} 行）`,
-          opts.htmlLocation.approxLine
-            ? `- 用户选中内容所在精确行号：约第 ${opts.htmlLocation.approxLine} 行（请直接用 read_file 读取第 ${Math.max(1, opts.htmlLocation.approxLine - 45)}~${Math.min(opts.htmlLocation.totalLines, opts.htmlLocation.approxLine + 95)} 行附近，切勿从第 1 行盲扫整份文件！）`
-            : '- 请先用 grep_search 定位目标章节行号后再读取对应片段，切勿盲扫整份大文件。',
-          '- 原地修改铁律：请严格复用该 HTML 文件已有的 CSS 类名与排版风格，使用局部精确编辑工具（edit_file / replace_file_content）写入目标位置（若插入 `.pa-sticky-note` 便签需确保包含 `hidden` 属性及 `.pa-note-ref` 触发器，且源码引用一律用 `包名.类名:行号` 或简短相对路径，严禁写入本机绝对路径！）。修改完成后在对话中用 2~3 条极简要点汇总改动即可。'
+          '【✏️ 当前已开启「可改 HTML」模式（允许按需原地修改左侧本地 HTML 文件）】：',
+          `- 左侧 HTML 文件路径：${opts.htmlLocation.absPath}（共 ${opts.htmlLocation.totalLines} 行${opts.htmlLocation.approxLine ? `，当前选中位置约在第 ${opts.htmlLocation.approxLine} 行` : ''}）`,
+          '- **按需动笔原则**：若用户只是口头提问概念/原理（未要求改页面、画图或种便签），请**直接精炼回答问题，无需调用工具读写数千行的 HTML 文件**；仅当用户明确要求「修改/补充 HTML、画图写进页面、直接插入便签」时，才精准读取目标行号附近（切勿从第 1 行盲扫全书）并使用局部编辑工具原地写入（若写 `.pa-sticky-note` 须含 `hidden` 与 `class="pa-note-ref"`，严禁写入本机绝对路径），改完用 2~3 条极简要点汇总即可。',
+          conciseRule
         ].join('\n')
       : conciseRule;
 
@@ -471,24 +469,27 @@ export interface StreamParserState {
   emittedNarrationStepIndices?: Set<number>;
 }
 
-async function emitNewAgyTranscriptUpdates(
+export async function emitNewAgyTranscriptUpdates(
   sessionId: string | undefined,
   state: StreamParserState,
   onEvent: (ev: ChatStreamEvent) => void,
-  beforeToolStepIndex?: number
+  beforeToolStepIndex?: number,
+  overrideTranscriptPath?: string
 ): Promise<void> {
-  if (!sessionId) return;
+  if (!sessionId && !overrideTranscriptPath) return;
   try {
-    const transcriptPath = path.join(
-      os.homedir(),
-      '.gemini',
-      'antigravity-cli',
-      'brain',
-      sessionId,
-      '.system_generated',
-      'logs',
-      'transcript.jsonl'
-    );
+    const transcriptPath =
+      overrideTranscriptPath ||
+      path.join(
+        os.homedir(),
+        '.gemini',
+        'antigravity-cli',
+        'brain',
+        sessionId!,
+        '.system_generated',
+        'logs',
+        'transcript.jsonl'
+      );
     const raw = await fs.readFile(transcriptPath, 'utf8');
     if (!state.emittedThoughtStepIndices) {
       state.emittedThoughtStepIndices = new Set<number>();
@@ -504,6 +505,12 @@ async function emitNewAgyTranscriptUpdates(
       const entry = JSON.parse(t);
       const stepIdx = typeof entry.step_index === 'number' ? entry.step_index : -1;
       if (stepIdx <= minStep) continue;
+      if (typeof beforeToolStepIndex === 'number' && stepIdx > beforeToolStepIndex) continue;
+
+      // CRITICAL: In `agy` transcript.jsonl, tool execution outputs (`read_file`, `run_command`, `edit_file`)
+      // have `source: "MODEL", type: "GENERIC"`. We MUST ONLY inspect `entry.type === "PLANNER_RESPONSE"`
+      // so raw file contents / command outputs are NEVER dumped into the chat stream!
+      if (entry.type !== 'PLANNER_RESPONSE') continue;
 
       if (
         typeof entry.thinking === 'string' &&
@@ -518,12 +525,13 @@ async function emitNewAgyTranscriptUpdates(
         });
       }
 
-      // Emit intermediate assistant narration (spoken BEFORE a tool call) so timeline interleaves prose & tools naturally!
+      // Only emit intermediate assistant narration from steps that ALSO invoked tools (`tool_calls.length > 0`),
+      // because non-tool final response steps already stream `text_delta` incrementally over stdout!
       if (
         typeof beforeToolStepIndex === 'number' &&
         stepIdx < beforeToolStepIndex &&
-        !state.emittedIncrementalDelta &&
-        (entry.type === 'PLANNER_RESPONSE' || entry.source === 'MODEL') &&
+        Array.isArray(entry.tool_calls) &&
+        entry.tool_calls.length > 0 &&
         typeof entry.content === 'string' &&
         entry.content.trim() &&
         !state.emittedNarrationStepIndices.has(stepIdx)
@@ -663,6 +671,7 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
         stepType === 'tool' || Boolean(su.tool_name || su.tool_info?.name);
       if (isActualToolStep) {
         const realToolName = String(su.tool_name || su.tool_info?.name || 'tool');
+        const toolStepIdx = typeof su.step_index === 'number' ? su.step_index : undefined;
         const paramSummary =
           summarizeToolParameters(su.tool_info?.parameters) ||
           (typeof su.target === 'string' ? su.target : undefined);
@@ -672,6 +681,7 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
             type: 'tool',
             name: realToolName,
             state: 'start',
+            stepIndex: toolStepIdx,
             summary: paramSummary
           });
         } else if (su.state === 'DONE') {
@@ -679,6 +689,7 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
             type: 'tool',
             name: realToolName,
             state: 'done',
+            stepIndex: toolStepIdx,
             summary: paramSummary,
             output: typeof su.tool_info?.output === 'string' ? su.tool_info.output : undefined,
             durationSec: typeof su.duration_seconds === 'number' ? su.duration_seconds : undefined
@@ -693,6 +704,7 @@ export function parseCliOutputLine(line: string, state: StreamParserState): Chat
             type: 'tool',
             name: realToolName,
             state: 'done',
+            stepIndex: toolStepIdx,
             summary: paramSummary,
             output: `⚠️ ${firstLine}`,
             durationSec: typeof su.duration_seconds === 'number' ? su.duration_seconds : undefined
@@ -987,87 +999,80 @@ function spawnPersistentSession(
   touchIdleTimer(sess);
 
   const rl = readline.createInterface({ input: child.stdout });
+  // Strict FIFO queue guarantees async transcript flushes never reorder TOOL CALL vs TOOL DONE!
+  let stdoutChain = Promise.resolve();
+
   rl.on('line', (line) => {
-    if (!sess.sawShellSentinel) {
-      if (line.includes(SHELL_STDOUT_SENTINEL)) {
-        sess.sawShellSentinel = true;
-        while (sess.pendingStdinLines.length > 0) {
-          const item = sess.pendingStdinLines.shift()!;
-          sess.child.stdin.write(item.line, item.cb);
+    stdoutChain = stdoutChain
+      .then(async () => {
+        if (!sess.sawShellSentinel) {
+          if (line.includes(SHELL_STDOUT_SENTINEL)) {
+            sess.sawShellSentinel = true;
+            while (sess.pendingStdinLines.length > 0) {
+              const item = sess.pendingStdinLines.shift()!;
+              sess.child.stdin.write(item.line, item.cb);
+            }
+          }
+          return;
         }
-      }
-      return;
-    }
 
-    const active = sess.activeTurn;
-    if (!active) return;
+        const active = sess.activeTurn;
+        if (!active) return;
 
-    if (line.trim()) {
-      active.onEvent({ type: 'raw', stream: 'stdout', line });
-    }
-
-    const parsed = parseCliOutputLine(line, active.state);
-    if (active.state.sessionId) {
-      sess.sessionId = active.state.sessionId;
-      if (!dialogId.startsWith('__distiller__')) {
-        dialogSessionBindings.set(dialogId, {
-          agentId: agent.id,
-          sessionId: active.state.sessionId
-        });
-      }
-    }
-
-    const firstToolStart = parsed.find((ev) => ev.type === 'tool' && ev.state === 'start');
-    let toolStepIdx: number | undefined;
-    if (firstToolStart && sess.kind === 'agy-stream') {
-      try {
-        const rawObj = JSON.parse(line);
-        if (typeof rawObj?.step_update?.step_index === 'number') {
-          toolStepIdx = rawObj.step_update.step_index;
+        if (line.trim()) {
+          active.onEvent({ type: 'raw', stream: 'stdout', line });
         }
-      } catch {
-        // ignore
-      }
-    }
 
-    const finalizeIfTurnDone = () => {
-      if (active.state.turnDone && sess.activeTurn === active) {
-        sess.activeTurn = null;
-        touchIdleTimer(sess);
-        active.onEvent({
-          type: 'done',
-          fullText: active.state.fullText,
-          sessionId: sess.sessionId
-        });
-        active.resolve({
-          fullText: active.state.fullText,
-          sessionId: sess.sessionId
-        });
-      }
-    };
+        const parsed = parseCliOutputLine(line, active.state);
+        if (active.state.sessionId) {
+          sess.sessionId = active.state.sessionId;
+          if (!dialogId.startsWith('__distiller__')) {
+            dialogSessionBindings.set(dialogId, {
+              agentId: agent.id,
+              sessionId: active.state.sessionId
+            });
+          }
+        }
 
-    if (sess.kind === 'agy-stream' && sess.sessionId && typeof toolStepIdx === 'number') {
-      // Flush preceding thought & intermediate narration from transcript BEFORE emitting the tool row!
-      void emitNewAgyTranscriptUpdates(
-        sess.sessionId,
-        active.state,
-        active.onEvent,
-        toolStepIdx
-      ).finally(() => {
-        for (const ev of parsed) active.onEvent(ev);
-        finalizeIfTurnDone();
-      });
-      return;
-    }
+        if (sess.kind === 'agy-stream' && sess.sessionId) {
+          let currentStepIdx: number | undefined;
+          try {
+            const rawObj = JSON.parse(line);
+            if (typeof rawObj?.step_update?.step_index === 'number') {
+              currentStepIdx = rawObj.step_update.step_index;
+            }
+          } catch {
+            // ignore
+          }
+          if (typeof currentStepIdx === 'number' || active.state.turnDone) {
+            await emitNewAgyTranscriptUpdates(
+              sess.sessionId,
+              active.state,
+              active.onEvent,
+              currentStepIdx
+            );
+          }
+        }
 
-    for (const ev of parsed) {
-      active.onEvent(ev);
-    }
-    if (sess.kind === 'agy-stream' && sess.sessionId && !active.state.turnDone) {
-      void emitNewAgyTranscriptUpdates(sess.sessionId, active.state, active.onEvent);
-    }
+        for (const ev of parsed) {
+          active.onEvent(ev);
+        }
 
-    finalizeIfTurnDone();
+        if (active.state.turnDone && sess.activeTurn === active) {
+          sess.activeTurn = null;
+          touchIdleTimer(sess);
+          active.onEvent({
+            type: 'done',
+            fullText: active.state.fullText,
+            sessionId: sess.sessionId
+          });
+          active.resolve({
+            fullText: active.state.fullText,
+            sessionId: sess.sessionId
+          });
+        }
+      })
+      .catch(() => {});
   });
 
   const rlErr = readline.createInterface({ input: child.stderr });
@@ -1100,25 +1105,27 @@ function spawnPersistentSession(
   });
 
   child.on('close', (code) => {
-    sess.dead = true;
-    persistentSessions.delete(dialogId);
-    clearTimeout(sess.idleTimer);
-    const active = sess.activeTurn;
-    if (active) {
-      sess.activeTurn = null;
-      if (code !== 0 && !active.state.fullText) {
-        const msg = `CLI 进程退出 (code=${code})`;
-        active.onEvent({ type: 'error', message: msg });
-        active.reject(new Error(msg));
-      } else {
-        active.onEvent({
-          type: 'done',
-          fullText: active.state.fullText,
-          sessionId: sess.sessionId
-        });
-        active.resolve({ fullText: active.state.fullText, sessionId: sess.sessionId });
+    void stdoutChain.finally(() => {
+      sess.dead = true;
+      persistentSessions.delete(dialogId);
+      clearTimeout(sess.idleTimer);
+      const active = sess.activeTurn;
+      if (active) {
+        sess.activeTurn = null;
+        if (code !== 0 && !active.state.fullText) {
+          const msg = `CLI 进程退出 (code=${code})`;
+          active.onEvent({ type: 'error', message: msg });
+          active.reject(new Error(msg));
+        } else {
+          active.onEvent({
+            type: 'done',
+            fullText: active.state.fullText,
+            sessionId: sess.sessionId
+          });
+          active.resolve({ fullText: active.state.fullText, sessionId: sess.sessionId });
+        }
       }
-    }
+    });
   });
 
   persistentSessions.set(dialogId, sess);

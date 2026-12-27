@@ -729,25 +729,26 @@ export async function loadHistoricalCliSessionMessages(
               attachedFileUrl: rich?.attachedFileUrl,
               createdAt: entry.created_at
             });
-          } else if (
-            (entry.type === 'PLANNER_RESPONSE' || entry.source === 'MODEL') &&
-            typeof entry.content === 'string' &&
-            entry.content.trim()
-          ) {
+          } else if (entry.type === 'PLANNER_RESPONSE') {
+            // CRITICAL: Only accept `PLANNER_RESPONSE` (never `type === 'GENERIC'`, which also has `source === 'MODEL'`
+            // in agy transcripts and contains raw `read_file` / `run_command` tool output!).
+            const cleanText = typeof entry.content === 'string' ? entry.content.trim() : '';
+            const cleanThink = typeof entry.thinking === 'string' ? entry.thinking.trim() : '';
+            if (!cleanText && !cleanThink) continue;
+
             const prev = turns[turns.length - 1];
             if (prev && prev.role === 'assistant') {
-              prev.text += '\n\n' + entry.content.trim();
-              if (typeof entry.thinking === 'string' && entry.thinking.trim()) {
-                prev.thoughts = (prev.thoughts ? prev.thoughts + '\n' : '') + entry.thinking.trim();
+              if (cleanText) {
+                prev.text = prev.text ? `${prev.text}\n\n${cleanText}` : cleanText;
+              }
+              if (cleanThink) {
+                prev.thoughts = prev.thoughts ? `${prev.thoughts}\n\n${cleanThink}` : cleanThink;
               }
             } else {
               turns.push({
                 role: 'assistant',
-                text: entry.content.trim(),
-                thoughts:
-                  typeof entry.thinking === 'string' && entry.thinking.trim()
-                    ? entry.thinking.trim()
-                    : undefined,
+                text: cleanText,
+                thoughts: cleanThink || undefined,
                 createdAt: entry.created_at
               });
             }

@@ -1,4 +1,4 @@
-export const BRIDGE_VERSION = '0.6.0';
+export const BRIDGE_VERSION = '0.6.1';
 
 export type GlobalProxyMode = 'url' | 'shell';
 
@@ -232,6 +232,7 @@ export type ChatStreamEvent =
       type: 'tool';
       name: string;
       state?: 'start' | 'done';
+      stepIndex?: number;
       summary?: string;
       output?: string;
       durationSec?: number;

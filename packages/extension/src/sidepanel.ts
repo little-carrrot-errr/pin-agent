@@ -47,6 +47,7 @@ type TimelineSegment =
       id: string;
       kind: 'tool';
       toolName: string;
+      stepIndex?: number;
       summary?: string;
       output?: string;
       durationSec?: number;
@@ -2650,12 +2651,27 @@ function buildToolDrawerText(seg: Extract<TimelineSegment, { kind: 'tool' }>): s
   return parts.join('\n');
 }
 
-function upsertSegmentDomNode(turnEl: HTMLElement, seg: TimelineSegment): void {
+function upsertSegmentDomNode(
+  turnEl: HTMLElement,
+  seg: TimelineSegment,
+  insertBeforeSegId?: string
+): void {
   const timelineEl = turnEl.querySelector('.assistant-timeline') as HTMLElement | null;
   if (!timelineEl) return;
 
   const waitingEl = turnEl.querySelector('.tl-waiting') as HTMLElement | null;
   if (waitingEl) waitingEl.style.display = 'none';
+
+  const appendOrInsert = (el: HTMLElement) => {
+    if (insertBeforeSegId) {
+      const refNode = timelineEl.querySelector(`[data-seg-id="${insertBeforeSegId}"]`);
+      if (refNode) {
+        timelineEl.insertBefore(el, refNode);
+        return;
+      }
+    }
+    timelineEl.appendChild(el);
+  };
 
   let segEl = timelineEl.querySelector(`[data-seg-id="${seg.id}"]`) as HTMLElement | null;
 
@@ -2673,7 +2689,7 @@ function upsertSegmentDomNode(turnEl: HTMLElement, seg: TimelineSegment): void {
         seg.open = !seg.open;
         segEl!.classList.toggle('open', Boolean(seg.open));
       });
-      timelineEl.appendChild(segEl);
+      appendOrInsert(segEl);
     }
     const btn = segEl.querySelector('.tl-step-trigger') as HTMLButtonElement;
     const drawer = segEl.querySelector('.tl-drawer') as HTMLDivElement;
@@ -3142,20 +3158,27 @@ function createTurnEventDispatcher(
         appendLog('meta', `[${thread.dialogId}] THINK: ${ev.delta}`);
 
         const lastSeg = segs[segs.length - 1];
+        // If `agy` flushes the final step's `thinking` right when the `agent_response` step completes
+        // (after `text_delta` already created the trailing prose `text` segment), place the `✨ 已思考` row
+        // right ABOVE that trailing `text` segment so reasoning always precedes the answer!
+        const trailingTextSeg = lastSeg && lastSeg.kind === 'text' ? lastSeg : undefined;
+        const prevBeforeTrailing =
+          trailingTextSeg && segs.length >= 2 ? segs[segs.length - 2] : lastSeg;
+
         if (
-          lastSeg &&
-          lastSeg.kind === 'thought' &&
+          prevBeforeTrailing &&
+          prevBeforeTrailing.kind === 'thought' &&
           (ev.stepIndex === undefined ||
-            lastSeg.stepIndex === undefined ||
-            lastSeg.stepIndex === ev.stepIndex)
+            prevBeforeTrailing.stepIndex === undefined ||
+            prevBeforeTrailing.stepIndex === ev.stepIndex)
         ) {
-          lastSeg.text += ev.stepIndex !== undefined ? `\n${ev.delta}` : ev.delta;
-          if (ev.stepIndex !== undefined) lastSeg.done = true;
-          if (assistant.pendingThoughtDurationSec && !lastSeg.durationSec) {
-            lastSeg.durationSec = assistant.pendingThoughtDurationSec;
+          prevBeforeTrailing.text += ev.stepIndex !== undefined ? `\n${ev.delta}` : ev.delta;
+          if (ev.stepIndex !== undefined) prevBeforeTrailing.done = true;
+          if (assistant.pendingThoughtDurationSec && !prevBeforeTrailing.durationSec) {
+            prevBeforeTrailing.durationSec = assistant.pendingThoughtDurationSec;
             assistant.pendingThoughtDurationSec = undefined;
           }
-          if (turnEl) upsertSegmentDomNode(turnEl, lastSeg);
+          if (turnEl) upsertSegmentDomNode(turnEl, prevBeforeTrailing);
         } else {
           markOpenThoughtsCompleted(thread, assistant);
           const newSeg: TimelineSegment = {
@@ -3168,8 +3191,13 @@ function createTurnEventDispatcher(
             open: false
           };
           assistant.pendingThoughtDurationSec = undefined;
-          segs.push(newSeg);
-          if (turnEl) upsertSegmentDomNode(turnEl, newSeg);
+          if (trailingTextSeg) {
+            segs.splice(segs.length - 1, 0, newSeg);
+            if (turnEl) upsertSegmentDomNode(turnEl, newSeg, trailingTextSeg.id);
+          } else {
+            segs.push(newSeg);
+            if (turnEl) upsertSegmentDomNode(turnEl, newSeg);
+          }
         }
         schedulePersistDialogState(false);
         if (isVisible) maybeAutoScrollChat();
@@ -3179,15 +3207,30 @@ function createTurnEventDispatcher(
         markOpenThoughtsCompleted(thread, assistant);
         const baseLabel = ev.summary ? `${ev.name} · ${ev.summary}` : ev.name;
 
+        // Match by exact `stepIndex` first so a single tool step can NEVER produce duplicate rows!
+        const matchedByStep =
+          ev.stepIndex !== undefined
+            ? segs.find(
+                (s): s is Extract<TimelineSegment, { kind: 'tool' }> =>
+                  s.kind === 'tool' && s.stepIndex === ev.stepIndex
+              )
+            : undefined;
+
         if (ev.state === 'done') {
-          const existingTool = [...segs]
-            .reverse()
-            .find(
-              (s): s is Extract<TimelineSegment, { kind: 'tool' }> =>
-                s.kind === 'tool' && !s.done && s.toolName === ev.name
-            );
+          const existingTool =
+            matchedByStep ||
+            [...segs]
+              .reverse()
+              .find(
+                (s): s is Extract<TimelineSegment, { kind: 'tool' }> =>
+                  s.kind === 'tool' &&
+                  !s.done &&
+                  s.toolName === ev.name &&
+                  (!ev.summary || !s.summary || s.summary === ev.summary)
+              );
           if (existingTool) {
             existingTool.done = true;
+            if (ev.stepIndex !== undefined) existingTool.stepIndex = ev.stepIndex;
             if (ev.summary && !existingTool.summary) existingTool.summary = ev.summary;
             if (ev.output) existingTool.output = ev.output;
             if (typeof ev.durationSec === 'number') existingTool.durationSec = ev.durationSec;
@@ -3197,6 +3240,7 @@ function createTurnEventDispatcher(
               id: newUid('seg'),
               kind: 'tool',
               toolName: ev.name,
+              stepIndex: ev.stepIndex,
               summary: ev.summary,
               output: ev.output,
               durationSec: ev.durationSec,
@@ -3213,11 +3257,15 @@ function createTurnEventDispatcher(
             .filter(Boolean)
             .join(' · ');
           appendLog('tool', `[${thread.dialogId}] TOOL DONE: ${baseLabel}${extra ? ` -> ${extra}` : ''}`);
+        } else if (matchedByStep) {
+          if (ev.summary && !matchedByStep.summary) matchedByStep.summary = ev.summary;
+          if (turnEl) upsertSegmentDomNode(turnEl, matchedByStep);
         } else {
           const startSeg: TimelineSegment = {
             id: newUid('seg'),
             kind: 'tool',
             toolName: ev.name,
+            stepIndex: ev.stepIndex,
             summary: ev.summary,
             done: false,
             open: false

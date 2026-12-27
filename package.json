@@ -1,6 +1,6 @@
 {
   "name": "pin-agent-monorepo",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": true,
   "description": "Pin local CLI Agent (agy, Claude Code, OpenCode, Gemini, Codex) codebase-grounded insights onto any local HTML page as self-contained sticky notes.",
   "repository": {

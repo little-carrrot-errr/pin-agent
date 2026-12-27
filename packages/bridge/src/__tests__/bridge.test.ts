@@ -33,6 +33,7 @@ import {
   buildCliInvocation,
   buildPersistentCliInvocation,
   composeContextualPrompt,
+  emitNewAgyTranscriptUpdates,
   extractJsonDraft,
   fallbackMarkdownToNoteDraft,
   inspectHtmlTargetLocation,
@@ -310,6 +311,7 @@ describe('Multi-CLI invocation & stream parser', () => {
         type: 'tool',
         name: 'read_file',
         state: 'start',
+        stepIndex: 1,
         summary: 'repo/GatewayDrainLifecycle.java:1-50'
       }
     ]);
@@ -935,6 +937,72 @@ describe('Concise path compactor, fuzzy IDE badge resolver & active turns API (v
     } finally {
       await handle.close();
       process.env.PIN_AGENT_HOME = prevHome;
+    }
+  });
+
+  it('never leaks agy GENERIC tool file outputs (source=MODEL, type=GENERIC) into chat delta prose', async () => {
+    const tmpTranscript = `/tmp/pin-agent-agy-transcript-${Date.now()}.jsonl`;
+    const lines = [
+      JSON.stringify({
+        step_index: 0,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '事务ACID是啥来着'
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        thinking: 'Evaluating local skills and checking reference section...',
+        content: '先核对一下本章节上下文：',
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/SKILL.md' } }]
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        content: 'Created At: 2026-12-27T16:53:02+08:00\nCompleted At: 2026-12-27T16:53:04+08:00\nShowing lines 1-80 of 80\nRAW_INTERMEDIATE_FILE_DUMP_MUST_NEVER_LEAK'
+      }),
+      JSON.stringify({
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        thinking: 'Summarizing ACID properties clearly.',
+        content: 'ACID 分别是原子性、一致性、隔离性、持久性。'
+      })
+    ];
+    await fs.writeFile(tmpTranscript, lines.join('\n') + '\n', 'utf8');
+
+    try {
+      const state: StreamParserState = {
+        emittedIncrementalDelta: false,
+        fullText: '',
+        turnStartStepIndex: 0
+      };
+      const emitted: any[] = [];
+
+      // Flush before tool step 2 + after final step 3
+      await emitNewAgyTranscriptUpdates('conv-test', state, (ev) => emitted.push(ev), 2, tmpTranscript);
+      await emitNewAgyTranscriptUpdates('conv-test', state, (ev) => emitted.push(ev), 3, tmpTranscript);
+      await emitNewAgyTranscriptUpdates('conv-test', state, (ev) => emitted.push(ev), undefined, tmpTranscript);
+
+      const allDeltas = emitted
+        .filter((e) => e.type === 'delta')
+        .map((e) => e.text)
+        .join('');
+      const allThoughts = emitted
+        .filter((e) => e.type === 'thought')
+        .map((e) => e.delta);
+
+      // Must contain intermediate narration from step 1 (which called tools), must NEVER contain GENERIC tool file dump,
+      // and must NOT duplicate final step 3 content (which streams via stdout text_delta)!
+      expect(allDeltas).toContain('先核对一下本章节上下文：');
+      expect(allDeltas).not.toContain('RAW_INTERMEDIATE_FILE_DUMP_MUST_NEVER_LEAK');
+      expect(allDeltas).not.toContain('Created At:');
+      expect(allDeltas).not.toContain('ACID 分别是原子性');
+      expect(allThoughts).toHaveLength(2);
+    } finally {
+      await fs.rm(tmpTranscript, { force: true });
     }
   });
 });
