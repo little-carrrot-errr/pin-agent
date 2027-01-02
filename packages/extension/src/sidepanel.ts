@@ -18,6 +18,13 @@ import {
   type StickyNotePayload,
   type TextQuoteAnchor
 } from '@pin-agent/shared';
+import {
+  renderInlineMarkdownWithMath,
+  renderMathInHtmlFragment,
+  renderPlainTextWithMath,
+  renderRichMarkdown,
+  truncateMarkdownPreservingMathAndCode
+} from '@pin-agent/shared/math';
 import type { ActivePageSelectionContext, CapturedScreenshotPayload } from './background.js';
 
 interface StagedImageItem {
@@ -539,6 +546,52 @@ chatView.addEventListener('click', (e) => {
   setTimeout(() => {
     target.textContent = '复制';
   }, 1300);
+});
+
+// Preserve original `$...$` / `$$...$$` LaTeX source when selecting and copying rendered KaTeX formulas!
+chatView.addEventListener('copy', (e) => {
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !e.clipboardData) return;
+  const range = sel.getRangeAt(0);
+
+  const ancestorEl =
+    range.commonAncestorContainer instanceof Element
+      ? range.commonAncestorContainer
+      : range.commonAncestorContainer.parentElement;
+  const singleMathHost = ancestorEl?.closest<HTMLElement>('[data-tex]');
+  if (singleMathHost) {
+    const tex = singleMathHost.getAttribute('data-tex') || '';
+    if (tex) {
+      const wrapped = singleMathHost.classList.contains('pa-math-block') ? `$$\n${tex}\n$$` : `$${tex}$`;
+      e.clipboardData.setData('text/plain', wrapped);
+      e.preventDefault();
+      return;
+    }
+  }
+
+  const frag = range.cloneContents();
+  if (!frag.querySelector('[data-tex]')) return;
+
+  frag.querySelectorAll<HTMLElement>('.pa-math-block[data-tex]').forEach((el) => {
+    const tex = el.getAttribute('data-tex') || '';
+    el.replaceWith(document.createTextNode(`\n$$\n${tex}\n$$\n`));
+  });
+  frag.querySelectorAll<HTMLElement>('.pa-math-inline[data-tex]').forEach((el) => {
+    const tex = el.getAttribute('data-tex') || '';
+    el.replaceWith(document.createTextNode(`$${tex}$`));
+  });
+
+  const tmp = document.createElement('div');
+  tmp.appendChild(frag);
+  e.clipboardData.setData('text/html', tmp.innerHTML);
+  tmp.style.position = 'fixed';
+  tmp.style.left = '-99999px';
+  tmp.style.opacity = '0';
+  document.body.appendChild(tmp);
+  const plain = tmp.innerText;
+  tmp.remove();
+  e.clipboardData.setData('text/plain', plain);
+  e.preventDefault();
 });
 
 function ensureTurnSegments(t: TurnItem): TimelineSegment[] {
@@ -2911,12 +2964,19 @@ function upsertSegmentDomNode(
       segEl.dataset.segId = seg.id;
       segEl.innerHTML = `
         <button type="button" class="tl-step-trigger ${seg.done ? '' : 'running'}"></button>
-        <div class="tl-drawer"></div>
+        <div class="tl-drawer md-thought"></div>
       `;
       const btn = segEl.querySelector('.tl-step-trigger') as HTMLButtonElement;
       btn.addEventListener('click', () => {
         seg.open = !seg.open;
         segEl!.classList.toggle('open', Boolean(seg.open));
+        if (seg.open) {
+          const d = segEl!.querySelector('.tl-drawer') as HTMLDivElement | null;
+          if (d && d.dataset.renderedSrc !== seg.text) {
+            d.innerHTML = renderMarkdown(seg.text.trim(), false);
+            d.dataset.renderedSrc = seg.text;
+          }
+        }
       });
       appendOrInsert(segEl);
     }
@@ -2924,7 +2984,10 @@ function upsertSegmentDomNode(
     const drawer = segEl.querySelector('.tl-drawer') as HTMLDivElement;
     btn.classList.toggle('running', !seg.done);
     btn.innerHTML = buildThoughtTriggerInner(seg);
-    drawer.textContent = seg.text.trim();
+    if (seg.open && drawer.dataset.renderedSrc !== seg.text) {
+      drawer.innerHTML = renderMarkdown(seg.text.trim(), false);
+      drawer.dataset.renderedSrc = seg.text;
+    }
     return;
   }
 
@@ -3159,7 +3222,7 @@ function createTurnDomElement(thread: ConversationThread, t: TurnItem): HTMLElem
     if (t.text) {
       const bubble = document.createElement('div');
       bubble.className = 'turn-user-bubble';
-      bubble.textContent = t.text;
+      bubble.innerHTML = renderPlainTextWithMath(t.text, 'katex-html');
       group.appendChild(bubble);
     }
     return group;
@@ -4037,10 +4100,14 @@ function buildInstantNoteDraft(
     contentLines.find((l) => l.startsWith('>') || /一句话|核心结论|本质/.test(l)) ||
     contentLines[0] ||
     '';
-  const cleanSummary = escapeHtml(summaryLine.replace(/^>\s*/, '').replace(/^#{1,4}\s*/, ''))
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-    .slice(0, 220);
+  const truncatedSummary = truncateMarkdownPreservingMathAndCode(
+    summaryLine.replace(/^>\s*/, '').replace(/^#{1,6}\s*/, ''),
+    200
+  );
+  const cleanSummary = renderInlineMarkdownWithMath(truncatedSummary, {
+    outputMode: 'mathml',
+    compactSourceRef: compactDisplaySourceRef
+  });
   const leadHtml = cleanSummary
     ? cleanSummary.startsWith('💡')
       ? cleanSummary
@@ -4214,8 +4281,13 @@ btnConfirmPin.addEventListener('click', async () => {
     badgeTitle: draftBadgeTitle.value.trim() || '源码便签',
     cardTitle: draftCardTitle.value.trim() || draftBadgeTitle.value.trim() || '源码便签',
     sourceBadge: rawBadgeSrc ? compactDisplaySourceRef(rawBadgeSrc) : undefined,
-    leadHtml: draftLead.value.trim() ? compactDisplayPathsInText(draftLead.value.trim()) : undefined,
-    bodyHtml: compactDisplayPathsInText(draftBody.value.trim() || '<p></p>'),
+    leadHtml: draftLead.value.trim()
+      ? renderMathInHtmlFragment(compactDisplayPathsInText(draftLead.value.trim()), 'mathml')
+      : undefined,
+    bodyHtml: renderMathInHtmlFragment(
+      compactDisplayPathsInText(draftBody.value.trim() || '<p></p>'),
+      'mathml'
+    ),
     anchor: activeAnchor || { exact: '', prefix: '', suffix: '' },
     agentId: cur.agentId,
     sessionId: cur.sessionId,
@@ -4263,131 +4335,11 @@ btnConfirmPin.addEventListener('click', async () => {
 
 function renderMarkdown(rawMd: string, forStickyNote = false): string {
   const md = compactDisplayPathsInText(rawMd);
-  const escaped = escapeHtml(md);
-  const codeBlocks: string[] = [];
-  const tokenized = escaped.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_m, lang, code) => {
-    const idx = codeBlocks.length;
-    if (forStickyNote) {
-      codeBlocks.push(`<pre class="sn-diagram"><code>${code.trimEnd()}</code></pre>`);
-    } else {
-      const langLabel = (lang || 'code').trim();
-      codeBlocks.push(
-        `<div class="code-card"><div class="code-card-head"><span>${langLabel}</span><button type="button" class="code-copy-btn">复制</button></div><pre><code>${code.trimEnd()}</code></pre></div>`
-      );
-    }
-    return `@@CB_${idx}@@`;
+  return renderRichMarkdown(md, {
+    forStickyNote,
+    mathOutput: forStickyNote ? 'mathml' : 'katex-html',
+    compactSourceRef: compactDisplaySourceRef
   });
-
-  const inline = (s: string) =>
-    s
-      .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-      .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-      .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, href) => {
-        if (/^https?:\/\//i.test(href)) {
-          return `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
-        }
-        return `<code>${compactDisplaySourceRef(href) || label}</code>`;
-      });
-
-  const rawLines = tokenized.split(/\r?\n/);
-  const out: string[] = [];
-  let listTag: 'ul' | 'ol' | null = null;
-
-  const closeList = () => {
-    if (listTag) {
-      out.push(`</${listTag}>`);
-      listTag = null;
-    }
-  };
-
-  for (let i = 0; i < rawLines.length; i++) {
-    const line = rawLines[i].trim();
-    if (!line || /^---+$/.test(line)) {
-      closeList();
-      continue;
-    }
-    if (/^@@CB_\d+@@$/.test(line)) {
-      closeList();
-      out.push(line);
-      continue;
-    }
-
-    if (
-      line.startsWith('|') &&
-      i + 1 < rawLines.length &&
-      /^\|\s*:?-{2,}/.test(rawLines[i + 1].trim())
-    ) {
-      closeList();
-      const parseRow = (r: string) =>
-        r
-          .replace(/^\|/, '')
-          .replace(/\|$/, '')
-          .split('|')
-          .map((c) => inline(c.trim()));
-
-      const headers = parseRow(line);
-      i += 2;
-      const rows: string[][] = [];
-      while (i < rawLines.length && rawLines[i].trim().startsWith('|')) {
-        rows.push(parseRow(rawLines[i].trim()));
-        i++;
-      }
-      i--;
-
-      const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead>`;
-      const tbody = `<tbody>${rows
-        .map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`)
-        .join('')}</tbody>`;
-      if (forStickyNote) {
-        out.push(`<table class="sn-table">${thead}${tbody}</table>`);
-      } else {
-        out.push(`<div class="table-scroll"><table>${thead}${tbody}</table></div>`);
-      }
-      continue;
-    }
-
-    if (line.startsWith('&gt;')) {
-      closeList();
-      const inner = inline(line.replace(/^&gt;\s*/, ''));
-      out.push(forStickyNote ? `<div class="sn-talk">${inner}</div>` : `<blockquote>${inner}</blockquote>`);
-      continue;
-    }
-
-    const h = line.match(/^(#{1,4})\s+(.+)$/);
-    if (h) {
-      closeList();
-      out.push(forStickyNote ? `<p><strong>${inline(h[2])}</strong></p>` : `<h4>${inline(h[2])}</h4>`);
-      continue;
-    }
-
-    const ul = line.match(/^[-*•]\s+(.+)$/);
-    if (ul) {
-      if (listTag !== 'ul') {
-        closeList();
-        out.push('<ul>');
-        listTag = 'ul';
-      }
-      out.push(`<li>${inline(ul[1])}</li>`);
-      continue;
-    }
-
-    const ol = line.match(/^\d+[.)]\s+(.+)$/);
-    if (ol) {
-      if (listTag !== 'ol') {
-        closeList();
-        out.push('<ol>');
-        listTag = 'ol';
-      }
-      out.push(`<li>${inline(ol[1])}</li>`);
-      continue;
-    }
-
-    closeList();
-    out.push(`<p>${inline(line)}</p>`);
-  }
-  closeList();
-
-  return out.join('\n').replace(/@@CB_(\d+)@@/g, (_m, i) => codeBlocks[Number(i)] || '');
 }
 
 function escapeHtml(s: string): string {

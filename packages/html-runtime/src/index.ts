@@ -265,6 +265,29 @@ mark.pa-highlight.pa-flash {
   margin-top: 10px;
   font-size: 13px;
 }
+/* Self-Contained Offline MathML Styling inside Sticky Notes */
+.pa-sticky-note math annotation,
+.pa-sticky-note .katex-mathml annotation {
+  display: none !important;
+}
+.pa-sticky-note .pa-math-inline {
+  display: inline-block;
+  vertical-align: middle;
+  margin: 0 1px;
+}
+.pa-sticky-note .pa-math-inline math {
+  font-size: 1.04em;
+}
+.pa-sticky-note .pa-math-block {
+  display: block;
+  margin: 8px 0;
+  padding: 6px 8px;
+  overflow-x: auto;
+  text-align: center;
+}
+.pa-sticky-note .pa-math-block math {
+  font-size: 1.1em;
+}
 /* Floating Self-Contained Notes Index Dock */
 .pa-dock {
   position: fixed;

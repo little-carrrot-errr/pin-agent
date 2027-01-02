@@ -8,6 +8,7 @@ import {
   renderInlineAnchorHtml,
   renderStickyNoteCardHtml
 } from '@pin-agent/html-runtime';
+import { renderMathInHtmlFragment } from '@pin-agent/shared/math';
 import { compactPathsInText, compactSourceReference } from './path-compactor.js';
 
 import type {
@@ -68,7 +69,10 @@ export function buildVisibleTextProjection(rawHtml: string): VisibleProjection {
       const tagName = tagNameMatch ? tagNameMatch[1].toLowerCase() : '';
       const isClosing = tagBody.startsWith('/');
 
-      if (!isClosing && (tagName === 'script' || tagName === 'style' || tagName === 'head')) {
+      if (
+        !isClosing &&
+        (tagName === 'script' || tagName === 'style' || tagName === 'head' || tagName === 'annotation')
+      ) {
         const closeRe = new RegExp(`</${tagName}\\s*>`, 'ig');
         closeRe.lastIndex = tagEnd + 1;
         const m = closeRe.exec(rawHtml);
@@ -518,12 +522,14 @@ export function applyNotePatchToHtmlString(
     return removeNoteFromHtmlString(rawHtml, note.id);
   }
 
-  // Enforce zero absolute path leaks in sticky note badge & HTML body before patching disk!
+  // Enforce zero absolute path leaks & render any remaining LaTeX ($...$, $$...$$) to offline MathML before patching disk!
   const sanitizedNote: StickyNotePayload = {
     ...note,
     sourceBadge: note.sourceBadge ? compactSourceReference(note.sourceBadge) : note.sourceBadge,
-    leadHtml: note.leadHtml ? compactPathsInText(note.leadHtml) : note.leadHtml,
-    bodyHtml: compactPathsInText(note.bodyHtml)
+    leadHtml: note.leadHtml
+      ? renderMathInHtmlFragment(compactPathsInText(note.leadHtml), 'mathml')
+      : note.leadHtml,
+    bodyHtml: renderMathInHtmlFragment(compactPathsInText(note.bodyHtml), 'mathml')
   };
   note = sanitizedNote;
 

@@ -1,5 +1,6 @@
 import esbuild from 'esbuild';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
@@ -211,9 +212,33 @@ async function copyDir(src, dest) {
   }
 }
 
+async function bundleKatexAssets() {
+  const sharedRequire = createRequire(path.resolve(rootDir, '../shared/package.json'));
+  const katexCssSrc = sharedRequire.resolve('katex/dist/katex.min.css');
+  const katexDistDir = path.dirname(katexCssSrc);
+  const katexFontsSrcDir = path.join(katexDistDir, 'fonts');
+  const katexFontsDestDir = path.join(distDir, 'fonts');
+
+  await fs.mkdir(katexFontsDestDir, { recursive: true });
+  const fontFiles = await fs.readdir(katexFontsSrcDir);
+  for (const file of fontFiles) {
+    if (file.endsWith('.woff2')) {
+      await fs.copyFile(path.join(katexFontsSrcDir, file), path.join(katexFontsDestDir, file));
+    }
+  }
+
+  const rawCss = await fs.readFile(katexCssSrc, 'utf8');
+  const woff2OnlyCss = rawCss.replace(
+    /,url\(fonts\/[^)]+\.woff\)\s*format\("woff"\),url\(fonts\/[^)]+\.ttf\)\s*format\("truetype"\)/g,
+    ''
+  );
+  await fs.writeFile(path.join(distDir, 'katex.min.css'), woff2OnlyCss, 'utf8');
+}
+
 async function build() {
   await fs.rm(distDir, { recursive: true, force: true });
   await copyDir(publicDir, distDir);
+  await bundleKatexAssets();
 
   const iconsDir = path.join(distDir, 'icons');
   await fs.mkdir(iconsDir, { recursive: true });

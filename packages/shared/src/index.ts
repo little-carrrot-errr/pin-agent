@@ -1,4 +1,4 @@
-export const BRIDGE_VERSION = '0.7.0';
+export const BRIDGE_VERSION = '0.7.1';
 
 export type GlobalProxyMode = 'url' | 'shell';
 
@@ -353,8 +353,8 @@ export const BUILTIN_TEMPLATES: DistillTemplate[] = [
    - "badgeTitle": 14字以内的极简短标题（用于行内 📌 胶囊按钮，不要带 emoji）
    - "cardTitle": 便签展开卡片的完整问题标题（不要带 📌 前缀）
    - "sourceBadge": 简短源码位置（包名.类名:行号 或 模块/文件名:行号，严禁绝对路径！）
-   - "leadHtml": 一句话直觉破题（支持 <code> 和 <strong> 标签，以 "💡 一句话破题：" 开头）
-   - "bodyHtml": 结构化正文 HTML 片段，仅允许使用 <p>, <ul>, <ol>, <li>, <strong>, <code>, <pre class="sn-diagram">, <table class="sn-table"><thead><tbody><tr><th><td>, <div class="sn-talk"> 标签。禁止输出 markdown 代码围栏！`
+   - "leadHtml": 一句话直觉破题（支持 <code>、<strong> 标签及 $...$ 行内 LaTeX 公式，以 "💡 一句话破题：" 开头）
+   - "bodyHtml": 结构化正文 HTML 片段，仅允许使用 <p>, <ul>, <ol>, <li>, <strong>, <code>, <pre class="sn-diagram">, <table class="sn-table"><thead><tbody><tr><th><td>, <div class="sn-talk"> 标签（数学公式可直接使用 $...$ 或 $$...$$ LaTeX 语法，系统会自动渲染为离线公式）。禁止输出 markdown 代码围栏！`
   },
   {
     id: 'paper-deep-dive',

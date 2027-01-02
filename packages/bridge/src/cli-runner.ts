@@ -17,6 +17,12 @@ import {
   type PinAgentConfig
 } from '@pin-agent/shared';
 import {
+  renderInlineMarkdownWithMath,
+  renderMathInHtmlFragment,
+  renderRichMarkdown,
+  truncateMarkdownPreservingMathAndCode
+} from '@pin-agent/shared/math';
+import {
   getModelCatalogForAgent,
   resolveEffectiveModelAndEffort
 } from './model-catalog.js';
@@ -2081,8 +2087,10 @@ export function extractJsonDraft(
         sourceBadge: obj.sourceBadge
           ? compactSourceReference(String(obj.sourceBadge), workspacePaths)
           : '',
-        leadHtml: obj.leadHtml ? compactPathsInText(String(obj.leadHtml), workspacePaths) : '',
-        bodyHtml: compactPathsInText(body, workspacePaths)
+        leadHtml: obj.leadHtml
+          ? renderMathInHtmlFragment(compactPathsInText(String(obj.leadHtml), workspacePaths), 'mathml')
+          : '',
+        bodyHtml: renderMathInHtmlFragment(compactPathsInText(body, workspacePaths), 'mathml')
       };
     }
   } catch {
@@ -2124,18 +2132,20 @@ export function fallbackMarkdownToNoteDraft(
     ? compactSourceReference(`${srcMatch[1]}:${srcMatch[2]}`, workspacePaths)
     : '';
 
-  // Auto-extract concise 1-sentence takeaway for .sn-lead
+  // Auto-extract concise 1-sentence takeaway for .sn-lead (preserving intact LaTeX / code spans)
   const lines = cleanedMd
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith('```') && !l.startsWith('|') && !/^[-=]{3,}$/.test(l));
   const quoteLine = lines.find((l) => l.startsWith('>') || /一句话/.test(l));
-  const rawLead = (quoteLine || lines[0] || '')
-    .replace(/^>\s*/, '')
-    .replace(/^#{1,4}\s*/, '')
-    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
-    .slice(0, 180);
+  const strippedLeadMd = truncateMarkdownPreservingMathAndCode(
+    (quoteLine || lines[0] || '').replace(/^>\s*/, '').replace(/^#{1,6}\s*/, ''),
+    180
+  );
+  const rawLead = renderInlineMarkdownWithMath(strippedLeadMd, {
+    outputMode: 'mathml',
+    compactSourceRef: (href) => compactSourceReference(href, workspacePaths)
+  });
   const leadHtml = rawLead
     ? rawLead.startsWith('💡')
       ? rawLead
@@ -2153,131 +2163,11 @@ export function fallbackMarkdownToNoteDraft(
 }
 
 export function simpleMarkdownToHtml(md: string): string {
-  const escaped = md
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-
-  const blocks: string[] = [];
-  const withPlaceholders = escaped.replace(/```[\w-]*\n([\s\S]*?)```/g, (_m, code) => {
-    const idx = blocks.length;
-    blocks.push(`<pre class="sn-diagram"><code>${code.trimEnd()}</code></pre>`);
-    return `@@CODEBLOCK_${idx}@@`;
+  return renderRichMarkdown(md, {
+    forStickyNote: true,
+    mathOutput: 'mathml',
+    compactSourceRef: (href) => compactSourceReference(href)
   });
-
-  const inlineFmt = (s: string) =>
-    s
-      .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-      .replace(/`([^`\n]+)`/g, '<code>$1</code>')
-      .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, href) => {
-        if (/^https?:\/\//i.test(href)) {
-          return `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`;
-        }
-        const shortRef = compactSourceReference(href);
-        return `<code>${shortRef || label}</code>`;
-      });
-
-  const rawLines = withPlaceholders.split(/\r?\n/);
-  const out: string[] = [];
-  let listTag: 'ul' | 'ol' | null = null;
-
-  const closeList = () => {
-    if (listTag) {
-      out.push(`</${listTag}>`);
-      listTag = null;
-    }
-  };
-
-  for (let i = 0; i < rawLines.length; i++) {
-    const line = rawLines[i].trim();
-    if (!line || /^---+$/.test(line)) {
-      closeList();
-      continue;
-    }
-    if (/^@@CODEBLOCK_\d+@@$/.test(line)) {
-      closeList();
-      out.push(line);
-      continue;
-    }
-
-    // Markdown Table block: header row + `| --- |` separator row
-    if (
-      line.startsWith('|') &&
-      i + 1 < rawLines.length &&
-      /^\|\s*:?-{2,}/.test(rawLines[i + 1].trim())
-    ) {
-      closeList();
-      const parseCells = (row: string) =>
-        row
-          .replace(/^\|/, '')
-          .replace(/\|$/, '')
-          .split('|')
-          .map((c) => inlineFmt(c.trim()));
-
-      const headers = parseCells(line);
-      i += 2; // skip header + separator
-      const bodyRows: string[][] = [];
-      while (i < rawLines.length && rawLines[i].trim().startsWith('|')) {
-        bodyRows.push(parseCells(rawLines[i].trim()));
-        i++;
-      }
-      i--; // step back one since loop increments
-
-      const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join('')}</tr></thead>`;
-      const tbody = `<tbody>${bodyRows
-        .map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`)
-        .join('')}</tbody>`;
-      out.push(`<table class="sn-table">${thead}${tbody}</table>`);
-      continue;
-    }
-
-    // Blockquote (`&gt; ...`) -> `.sn-talk`
-    if (line.startsWith('&gt;')) {
-      closeList();
-      out.push(`<div class="sn-talk">${inlineFmt(line.replace(/^&gt;\s*/, ''))}</div>`);
-      continue;
-    }
-
-    // Unordered list
-    const ulMatch = line.match(/^[-*•]\s+(.+)$/);
-    if (ulMatch) {
-      if (listTag !== 'ul') {
-        closeList();
-        out.push('<ul>');
-        listTag = 'ul';
-      }
-      out.push(`<li>${inlineFmt(ulMatch[1])}</li>`);
-      continue;
-    }
-
-    // Ordered list
-    const olMatch = line.match(/^\d+[.)]\s+(.+)$/);
-    if (olMatch) {
-      if (listTag !== 'ol') {
-        closeList();
-        out.push('<ol>');
-        listTag = 'ol';
-      }
-      out.push(`<li>${inlineFmt(olMatch[1])}</li>`);
-      continue;
-    }
-
-    // Heading -> strong paragraph
-    const hMatch = line.match(/^#{1,4}\s+(.+)$/);
-    if (hMatch) {
-      closeList();
-      out.push(`<p><strong>${inlineFmt(hMatch[1])}</strong></p>`);
-      continue;
-    }
-
-    closeList();
-    out.push(`<p>${inlineFmt(line)}</p>`);
-  }
-  closeList();
-
-  return out
-    .join('\n')
-    .replace(/@@CODEBLOCK_(\d+)@@/g, (_m, idx) => blocks[Number(idx)] || '');
 }
 
 function resolveWorkspacePaths(

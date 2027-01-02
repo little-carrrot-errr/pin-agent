@@ -7,6 +7,12 @@ import {
   createDefaultConfig,
   type StickyNotePayload
 } from '@pin-agent/shared';
+import {
+  renderInlineMarkdownWithMath,
+  renderMathInHtmlFragment,
+  renderPlainTextWithMath,
+  renderRichMarkdown
+} from '@pin-agent/shared/math';
 import { materializeImageAttachments } from '../config-store.js';
 import { registerWorkspaceDirectory } from '../finder-picker.js';
 import {
@@ -1161,5 +1167,150 @@ describe('Concise path compactor, fuzzy IDE badge resolver & active turns API (v
     const confirmDelta = cpResEvs.find((e) => e.type === 'delta') as any;
     expect(confirmDelta?.text).toContain('/compact');
     expect(confirmDelta?.text).toContain('178.5K');
+  });
+});
+
+describe('LaTeX formula parsing & KaTeX/MathML rendering', () => {
+  it('renders inline $...$ and \\(...\\) and display $$...$$ / \\[...\\] / ```math in Side Panel mode', () => {
+    const dfsMd = [
+      "结论：DFS 的空间复杂度取决于**递归调用栈的最大深度**；在最坏情况下（整个网格全是陆地 `'1'`），DFS 会沿着一条不回头的路径走遍所有格子后才开始回溯，此时调用栈深度达到 $M \\times N$，因此空间复杂度为 $O(MN)$。",
+      '',
+      '无空格紧贴中文：深度达到$M\\times N$，空间为\\(O(V + E)\\)，支持 $ M \\times N $ 带空格命令。',
+      '',
+      '$$',
+      '\\begin{aligned}',
+      '\\text{最大栈深} &= M \\times N \\\\',
+      '\\text{空间复杂度} &= O(MN)',
+      '\\end{aligned}',
+      '$$',
+      '',
+      '\\[ dp[i][j] = \\max(dp[i-1][j], dp[i][j-1]) + 1 \\]',
+      '',
+      '```math',
+      'T(n) = 2T\\left(\\frac{n}{2}\\right) + O(n)',
+      '```'
+    ].join('\n');
+
+    const html = renderRichMarkdown(dfsMd, { forStickyNote: false });
+
+    // Raw `$M \times N$` / `$O(MN)$` delimiters must be gone, replaced by crisp KaTeX spans + `data-tex`
+    expect(html).not.toContain('$M \\times N$');
+    expect(html).not.toContain('$O(MN)$');
+    expect(html).toContain('class="pa-math-inline"');
+    expect(html).toContain('data-tex="M \\times N"');
+    expect(html).toContain('data-tex="O(MN)"');
+    expect(html).toContain('data-tex="O(V + E)"');
+    expect(html).toContain('class="pa-math-block"');
+    expect(html).toContain('class="katex"');
+    // Inline code `'1'` must remain intact
+    expect(html).toContain("<code>'1'</code>");
+  });
+
+  it('protects tables with pipes |x|, < > & operators, ** / _ in math, and blockquote multi-line $$', () => {
+    const complexMd = [
+      '| 指标 | 公式 | 复杂度 |',
+      '| :--- | :--- | :--- |',
+      '| 曼哈顿距离 | $|x_1 - x_2| + |y_1 - y_2|$ | $O(1)$ |',
+      '| 边界与最优解 | 当 $0 < r < M$ 且 $P^{**}$ 收敛 | $k$th 项 |',
+      '',
+      '> $$',
+      '> S(M, N) = M \\times N',
+      '> $$'
+    ].join('\n');
+
+    const html = renderRichMarkdown(complexMd, { forStickyNote: false });
+    // Table must have exact 3 columns per row (not split by |x_1 - x_2|)
+    const rowMatches = html.match(/<td>/g) || [];
+    expect(rowMatches).toHaveLength(6);
+    expect(html).toContain('data-tex="|x_1 - x_2| + |y_1 - y_2|"');
+    expect(html).toContain('data-tex="0 &lt; r &lt; M"');
+    expect(html).toContain('data-tex="P^{**}"');
+    expect(html).toContain('data-tex="k"');
+    // Blockquote inner `>` must be stripped from TeX expression
+    expect(html).toContain('data-tex="S(M, N) = M \\times N"');
+  });
+
+  it('never misparses currency ranges, shell variables, or code blocks, and handles streaming partial tokens safely', () => {
+    const trickyMd = [
+      'Pricing: Cost is $100 to $200 per seat, $5-$10/mo, US$50 ~ US$100, and escaped \\$100 ~ \\$200.',
+      '中文价格与公式混排：原价$50，现价$30；套餐$5~$10，算法复杂度$O(N)$，阈值$\\alpha > 0$；单价$50，空间$\\beta$。',
+      'Shell & Code: check `$PATH` and `` `$M \\times N$` `` or /usr/$LOCAL/$PATH.',
+      '```bash',
+      'echo "$1 and $2 costs $100"',
+      '```',
+      'Streaming incomplete tail: 正在输出 $M \\times'
+    ].join('\n');
+
+    const html = renderRichMarkdown(trickyMd, { forStickyNote: false });
+
+    expect(html).toContain('Cost is $100 to $200 per seat, $5-$10/mo, US$50 ~ US$100, and escaped $100 ~ $200.');
+    expect(html).toContain('原价$50，现价$30；套餐$5~$10，算法复杂度');
+    expect(html).toContain('data-tex="O(N)"');
+    expect(html).toContain('data-tex="\\alpha &gt; 0"');
+    expect(html).toContain('单价$50，空间');
+    expect(html).toContain('data-tex="\\beta"');
+    expect(html).toContain('<code>$PATH</code>');
+    expect(html).toContain('<code>`$M \\times N$`</code>');
+    expect(html).toContain('/usr/$LOCAL/$PATH');
+    expect(html).toContain('echo "$1 and $2 costs $100"');
+    expect(html).toContain('正在输出 $M \\times');
+
+    // User prompt plain-text renderer also renders math while keeping newlines & code spans intact
+    const userBubbleHtml = renderPlainTextWithMath('为什么 `$grid` 的 DFS 空间是 $O(M \\times N)$？');
+    expect(userBubbleHtml).toContain('`$grid`');
+    expect(userBubbleHtml).toContain('data-tex="O(M \\times N)"');
+  });
+
+  it('renders self-contained offline W3C MathML inside sticky notes (distill, fallback, and HTML patcher)', () => {
+    const answerMd =
+      "结论：最坏蛇形路径调用栈深度达到 $M \\times N$，因此空间复杂度为 $O(MN)$。\n\n- 网格大小：$M \\times N$\n- 辅助栈：$`'1'`$ 原地标记";
+    const fallback = fallbackMarkdownToNoteDraft('岛屿数量', '为什么空间复杂度是O(MN)?', answerMd);
+
+    expect(fallback.leadHtml).toContain('<math');
+    expect(fallback.leadHtml).not.toContain('$M \\times N$');
+    expect(fallback.bodyHtml).toContain('<math');
+    expect(fallback.bodyHtml).not.toContain('$O(MN)$');
+
+    // LLM JSON distillation where LLM returned HTML containing raw `$...$` formulas AND `<code>$PATH</code>`
+    const extracted = extractJsonDraft(
+      JSON.stringify({
+        badgeTitle: 'DFS 空间复杂度',
+        cardTitle: '为什么岛屿数量 DFS 空间是 O(MN)？',
+        leadHtml: '💡 一句话破题：全陆地蛇形路径栈深达 $M \\times N$，即 $O(MN)$。',
+        bodyHtml:
+          '<ul><li><strong>栈深上限</strong>：最大压栈 $M \\times N$ 层（环境变量 <code>$JAVA_OPTS</code> 不受影响）。</li></ul>'
+      })
+    );
+    expect(extracted).not.toBeNull();
+    expect(extracted!.leadHtml).toContain('<math');
+    expect(extracted!.bodyHtml).toContain('<math');
+    expect(extracted!.bodyHtml).toContain('<code>$JAVA_OPTS</code>');
+
+    // Direct HTML fragment helper leaves `<code>` and attributes untouched
+    const frag = renderMathInHtmlFragment(
+      '<p><a href="https://example.com?a=$1&b=$2">链接</a> 复杂度 $0 &lt; k \\le M \\times N$ 且 <code>$HOME</code></p>',
+      'mathml'
+    );
+    expect(frag).toContain('href="https://example.com?a=$1&b=$2"');
+    expect(frag).toContain('<code>$HOME</code>');
+    expect(frag).toContain('<math');
+
+    // Surgical HTML patcher injects MathML CSS rule and skips `<annotation>` during anchor matching
+    const rawPage = `<!DOCTYPE html><html><head><title>Algo</title></head><body><p>岛屿数量 DFS 空间复杂度分析</p></body></html>`;
+    const note: StickyNotePayload = {
+      id: 'note-pa-dfs-space',
+      badgeTitle: 'DFS 空间复杂度',
+      cardTitle: '为什么是 O(MN)',
+      leadHtml: '💡 一句话破题：栈深 $M \\times N$',
+      bodyHtml: '<p>最坏空间复杂度为 $O(MN)$。</p>',
+      anchor: { exact: 'DFS 空间复杂度', prefix: '岛屿数量 ', suffix: '分析' },
+      agentId: 'agy',
+      createdAt: '2027-01-01T00:00:00Z',
+      updatedAt: '2027-01-01T00:00:00Z'
+    };
+    const patched = applyNotePatchToHtmlString(rawPage, note, 'insert', 'amber');
+    expect(patched).toContain('.pa-sticky-note math annotation');
+    expect(patched).toContain('<math xmlns="http://www.w3.org/1998/Math/MathML">');
+    expect(patched).not.toContain('栈深 $M \\times N$');
   });
 });
